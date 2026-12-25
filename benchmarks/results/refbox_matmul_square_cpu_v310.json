@@ -68,7 +68,7 @@
    "--clock-ceiling",
    "200",
    "--out",
-   "~/projects/serious-stuff/low-level/peregrine/benchmarks/results/local/v3.1/p9/matmul-square_cpu_s0.json",
+   "matmul-square_cpu_s0.json",
    "--group",
    "matmul-square",
    "--seeds",
