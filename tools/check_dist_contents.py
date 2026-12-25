@@ -7,7 +7,7 @@ dist-info. Both rules are allowlists, so a stray file of any name fails the
 check whatever it is called.
 
 Usage:
-    python tools/check_dist_contents.py sdist dist/peregrine-*.tar.gz
+    python tools/check_dist_contents.py sdist dist/*.tar.gz
     python tools/check_dist_contents.py wheel wheelhouse/*.whl
 """
 
@@ -27,12 +27,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WHEEL_ALLOWED = [
     r"peregrine/[A-Za-z_][A-Za-z0-9_]*\.py",
     r"peregrine/_core\.(pyd|abi3\.so)",
-    r"peregrine\.libs/(msvcp140|vcomp140)-[0-9a-f]{32}\.dll",
-    r"peregrine\.libs/libgomp-[0-9a-f]{8}\.so(\.[0-9]+)*",
-    r"peregrine-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/(METADATA|WHEEL|RECORD|DELVEWHEEL)",
-    r"peregrine-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/licenses/[A-Za-z_.-]+",
+    r"peregrine_linalg\.libs/(msvcp140|vcomp140)-[0-9a-f]{32}\.dll",
+    r"peregrine_linalg\.libs/libgomp-[0-9a-f]{8}\.so(\.[0-9]+)*",
+    r"peregrine_linalg-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/(METADATA|WHEEL|RECORD|DELVEWHEEL)",
+    r"peregrine_linalg-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/licenses/[A-Za-z_.-]+",
     # auditwheel records the libraries it bundles in a software bill of materials.
-    r"peregrine-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/sboms/[A-Za-z0-9_.-]+\.json",
+    r"peregrine_linalg-[0-9][0-9.]*(\.dev[0-9]+)?\.dist-info/sboms/[A-Za-z0-9_.-]+\.json",
 ]
 
 
