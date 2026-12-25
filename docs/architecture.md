@@ -7,6 +7,13 @@ messages, and the decision of where a product runs. The native module
 kernels and knows nothing about Python semantics. One abi3 wheel serves
 CPython 3.12 and later.
 
+In `python/peregrine`, `__init__.py` holds the seven operations, `_checks.py`
+the argument checks they share, `_device.py` the arrays that live on the GPU,
+`_routing.py` and `policy.py` the choice between CPU and GPU, `calibrate.py` the
+measurements that choice reads, and `check.py` the `python -m peregrine.check`
+command. The kernels are in `src/cpu` and `src/cuda`, the bindings in
+`src/bindings`.
+
 ## The call path
 
 A small matmul on this machine costs well under a microsecond in arithmetic,
@@ -42,6 +49,14 @@ longer than the arithmetic that fills them. The cache holds at most 256 MiB;
 
 ## CPU matmul
 
+Every kernel adds an element's products in the same order, written down in
+`src/cpu/gemm_order.hpp`: chains of 256 fused multiply-adds, added up in order.
+That order is what keeps the error small when the inner dimension is long, and
+what makes the bits the same whichever AVX2 kernel runs.
+[numerics.md](numerics.md) has the bound and the proof. The packed engine works
+this way anyway, since 256 is its block size in `k`; the others keep each chain's
+sum in registers or in a small scratch buffer and add it to the result.
+
 `choose_gemm_path` picks one of four kernels from the shape alone, so the
 choice never depends on the thread count:
 
@@ -60,8 +75,9 @@ choice never depends on the thread count:
   column tiles. There is no barrier per block step; each thread waits only for
   the B panel it needs and for the buffer it is about to overwrite, and the
   kernel prefetches the next B panel while it computes the current one.
-- **naive**, when the CPU or OS lacks AVX2 and FMA: a plain strided loop. It is
-  also the correctness reference in the tests and is never vectorized by hand.
+- **naive**, when the CPU or OS lacks AVX2 and FMA: a plain strided loop over the
+  same chains. The tests also check the other kernels against it, so it is never
+  vectorized by hand.
 
 Feature detection checks CPUID for AVX2 and FMA and also checks, through
 OSXSAVE and XGETBV, that the operating system saves the YMM registers, so a
@@ -79,6 +95,10 @@ number of physical cores in the process's affinity mask. Each call sizes its
 team from the work it has, so a small call does not wake six threads. Peregrine
 never calls `omp_set_num_threads`, because on MSVC's runtime that changes the
 setting for every library in the process.
+
+GCC's OpenMP runtime doesn't survive a `fork`: its worker threads don't exist in
+the child, which would wait for them forever. So on Linux a process forked after
+importing Peregrine runs every call on one thread, and the bits are the same.
 
 Results do not depend on the team size: each output element is computed by
 one thread, in a fixed order, and threads only divide the elements between
@@ -124,3 +144,17 @@ on the CPU. float64 host products never auto-route to the GPU.
 
 `set_backend("cpu")` or `set_backend("cuda")` overrides the router, and
 `PEREGRINE_BACKEND` sets the starting backend.
+
+## Settings
+
+Set these before `peregrine` is imported.
+
+| Variable | Effect |
+| --- | --- |
+| `PEREGRINE_NUM_THREADS` | Thread count, unless `set_num_threads` is called. |
+| `PEREGRINE_BACKEND` | Starting backend: `auto` (default), `cpu`, or `cuda`. |
+| `PEREGRINE_CACHE_DIR` | Where `calibrate()` stores this machine's timings. |
+| `PEREGRINE_OUTPUT_CACHE_MB` | Cap on kept result buffers (default 256; 0 turns it off). |
+| `PEREGRINE_ALLOW_TF32` | Lets GPU float32 products use TF32 (off by default). |
+| `PEREGRINE_DISABLE_FAST_ENTRIES` | Sends every call through the Python path (for testing). |
+| `PEREGRINE_DISABLE_AVX2` | Uses the plain kernels (for testing). |
