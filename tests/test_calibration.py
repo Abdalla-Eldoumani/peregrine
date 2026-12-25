@@ -1,88 +1,6 @@
-"""Calibration and dispatch suite: calibration cost, the cache, its fail-safe
-read, the static fallback, and the routing decisions. The shared infrastructure
-(the requires_cuda skip gate and the PEREGRINE_CACHE_DIR cache isolation idiom)
-lives here once so each test needs no setup of its own.
-
-requires_cuda() (conftest) is the one GPU gate, identical to test_cuda.py: build
-flag plus a usable-device probe, deferring to pg.has_cuda(). CPU-only and the
-WSL/GCC clone stay green; only the GPU-measurement tests (the live crossover and
-the real-device calibrate path) carry @gpu. Most routing tests are NOT gated: a
-backend decision is a PURE function fed a synthetic calibration dict, so it runs
-everywhere and asserts a backend ENUM ("cpu" / "cuda"), needing no tolerance.
-
-Cache isolation -- the design names PEREGRINE_CACHE_DIR. Every in-process
-test that touches the calibration cache redirects it to a pytest tmp_path so the
-real per-user cache is never read or written:
-
-    def test_writes_cache(tmp_path, monkeypatch):
-        monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
-        ...  # calibrate()/policy now read and write under tmp_path only
-
-For an PEREGRINE_BACKEND override the variable must be in the environment BEFORE the
-process starts (the dispatch policy reads it once, exactly like PEREGRINE_DISABLE_AVX2
-in test_fallback.py), so that test spawns a child with a full env copy and the
-override merged in -- the test_fallback.py:52-67 subprocess shape -- rather than
-monkeypatching in-process:
-
-    env = dict(os.environ, PEREGRINE_BACKEND="cpu")   # full copy: Windows DLL search
-    p = subprocess.run([sys.executable, "-c", SCRIPT, str(out_path)],
-                       env=env, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stderr          # child error surfaces as itself
-
-A warn-once or other process-global sentinel is isolated
-the same way the forced-OOM test isolates its sentinel (test_cuda.py:544-568): a
-subprocess per assertion, never an in-process reset that leaks across tests.
-
-Any numeric CPU-vs-GPU comparison routes through assert_matmul_close
-(conftest), never an inline rtol -- the single toleranced path, exactly like the
-CPU and CUDA suites; f32 is judged against the f64 ground truth the same way.
-Most routing tests compare a backend enum and need no tolerance at all.
-
-The -k test names, one per acceptance point, with the code each one exercises:
-
-    No calibration at import; bounded calibrate:
-        calibrate_budget          calibration completes within its time budget   [calibrate.py]
-        cpu_only_calibrate        a CPU-only build calibrates without a device    [calibrate.py]
-    Cache write; signature:
-        writes_cache              calibrate persists a cache file                 [calibrate.py]
-        cache_reuse               a second run reuses the cache, does not redo     [calibrate.py]
-        signature_distinct        a different machine signature -> a distinct key  [calibrate.py]
-    Corrupt/mismatch -> recalibrate, never half-load; cache override:
-        corrupt_recalibrate       a corrupt cache is discarded and recalibrated   [policy._load_cache]
-        schema_mismatch           an unknown schema version -> recalibrate         [policy._load_cache]
-        signature_mismatch        a signature mismatch -> recalibrate              [policy._load_cache]
-        atomic_write              the cache write is atomic, never half-written    [calibrate.py]
-        cache_dir_override        PEREGRINE_CACHE_DIR redirects the cache location [policy._cache_path]
-    Conservative static fallback; transfer cost in crossover:
-        static_fallback           no cache -> a conservative CPU-preferring choice [policy.choose_backend]
-        transfer_cost             the crossover accounts for host<->device transfer[policy.choose_backend]
-    Routing decisions; the FP64 trap:
-        f64_host_cpu              host f64 never auto-routes to the GPU            [policy.choose_backend]
-        f32_256_host_cpu          host f32 n=256 stays on the CPU (overhead floor) [policy.choose_backend]
-        f32_4096_host_gpu         host f32 n=4096 routes to the GPU                [policy.choose_backend]
-        set_backend               an explicit backend choice is honored           [policy.choose_backend]
-        env_backend               PEREGRINE_BACKEND (subprocess, env-before-import) [__init__.py]
-        live_crossover            real RTX 3060 calibration reproduces the routing (@gpu) [integration]
-    Routing on work and bytes moved:
-        staged_fit                the fixed cost is fitted from the staged series [policy._staging_floor]
-        skinny_host               skinny host products stay on the CPU            [policy.choose_backend]
-        reproduces_measured       grid decisions match measured staged vs CPU     [policy.choose_backend]
-        monotone                  square decisions are monotone in the work       [policy.choose_backend]
-        needs_compute             a host GPU route needs compute alone to win     [policy.choose_backend]
-    Per-process memos (no file system work after the first auto dispatch):
-        memoizes_calibration      the second dispatch reads no file and no NVML    [__init__.py]
-        invalidate                reset hook and set_backend drop the memos        [__init__.py]
-        replaces_memo             calibrate() installs what it wrote              [calibrate.py]
-        signature_from_probe      probe name + NVML driver, no subprocess          [calibrate.py]
-        nvml                      NVML read and every failure mode -> "n/a"        [calibrate.py]
-        schema1_cache_rejected    a schema-1 cache is never routed on              [policy._load_cache]
-    Forced cuda and the runtime fallback:
-        cuda_without_device       PEREGRINE_BACKEND=cuda raises at the first matmul [__init__.py]
-        stops_after_cuda_fallback no auto-routed device work after the fallback    [__init__.py]
-    What calibrate() measures:
-        bypasses_router           CPU series times the kernel, backend forced cpu  [calibrate.py]
-        min_time / grid / warm    minimum statistic, crossover refinement, warmup  [calibrate.py]
-"""
+"""calibrate(), its cache file, and the routing decisions fed by it. Every test that
+touches the cache points PEREGRINE_CACHE_DIR at its own folder; most routing tests
+feed choose_backend a made-up table, so only the @gpu ones need a device."""
 
 import importlib
 import json
@@ -97,60 +15,26 @@ import pytest
 import peregrine as pg
 from peregrine import policy
 
-# The SUBMODULE, fetched via import_module. The package re-exports
-# the calibrate FUNCTION as pg.calibrate (the public API),
-# which shadows the submodule attribute: `from peregrine import calibrate` and
-# `import peregrine.calibrate as calibrate` both now bind the FUNCTION. These
-# tests need the MODULE -- they call calibrate.calibrate(), _machine_signature(),
-# _cpu_brand() -- so import_module (which returns the module object from
-# sys.modules regardless of the namespace shadowing) is the reliable handle. The
-# public function is exercised as pg.calibrate elsewhere.
+# pg.calibrate is the function, which hides the module of the same name.
 calibrate = importlib.import_module("peregrine.calibrate")
 from conftest import assert_matmul_close, requires_cuda
 
 _CUDA_OK, _CUDA_REASON = requires_cuda()
-# Reused by every device-touching test (the live crossover
-# and the real-device calibrate path). The scaffold smoke test below is
-# deliberately NOT decorated: it must pass on every build to prove the file is
-# wired and collects even when CUDA is off.
 gpu = pytest.mark.skipif(not _CUDA_OK, reason=_CUDA_REASON)
 
 
-def test_calibration_module_scaffold():
-    # Runs everywhere, including CPU-only and WSL: proves this file collects and
-    # is wired to the package without depending on calibrate/policy.
-    # has_cuda() is the stable introspection surface and
-    # returns a bool on every build (False on a CPU-only build, never an
-    # exception), so the scaffold can assert its type as the everywhere-smoke,
-    # mirroring test_cuda.py's test_has_cuda_runtime.
-    assert isinstance(pg.has_cuda(), bool)
-
-
-# --- synthetic calibration table -------------------------------------------
+# --- A made-up calibration table. ---
 #
-# The whole routing contract is provable WITHOUT a GPU by feeding choose_backend
-# a synthetic calibration dict: it is a pure function, so its decisions are
-# fixed by the numbers in the table, not by the hardware. The numbers below are
-# constructed so the four acceptance points hold BY CONSTRUCTION, encoding the
-# physical fact the single-GFLOP/s model gets wrong:
-# at small n the host GPU path is dominated by a FIXED staging+launch floor, not
-# by asymptotic bandwidth, so n=256 host stays on the CPU while n=4096 host
-# crosses to the GPU.
-#
-# Times are per-(dtype, n) measured wall seconds on a log grid (the cache shape):
-#   cpu:  honest ~55 GF/s f32 / ~80 GF/s f64, work = 2*n^3 flops
-#   gpu:  a ~50us cuBLAS launch floor + asymptotic ~2600 GF/s compute (NO transfer)
-#   transfer: H2D(2 operands) + D2H(1 result) at ~12 GB/s PCIe
-#   staged: gpu + transfer + an 800us fixed staging floor (three
-#           Python->native->CUDA crossings + launch + pageable-copy setup) that
-#           dominates at small n; the policy fits its fixed cost from this
-#           series, and the fit recovers the 800us exactly.
-#
-# Resulting host square crossover is n=299, while the GPU's compute alone is
-# faster at every size (below n=128 both times clamp to the n=128 values), so:
-#   f32 n=256 host  -> CPU  (gpu_compute + transfer + fixed 0.93ms > cpu 0.61ms)
-#   f32 n=4096 host -> CUDA (70.5ms < cpu 2499ms)
-#   f32 n=256: compute alone favors the GPU, the host product stays on the CPU
+# choose_backend is a pure function of this table. Times are wall seconds per
+# (dtype, n):
+#   cpu:      about 55 GF/s in float32 and 80 GF/s in float64
+#   gpu:      a 50 us launch and 2600 GF/s of compute, no transfer
+#   transfer: two operands up and one result down, at 12 GB/s
+#   staged:   gpu + transfer + 800 us of fixed cost, which the policy fits back
+#             out of this series and which decides the small sizes
+# With these a square float32 host product crosses to the GPU at n = 299: 256
+# stays on the CPU (0.93 ms against 0.61 ms) and 4096 goes (70.5 ms against
+# 2499 ms), although the GPU's compute alone wins at both.
 
 _GRID = [128, 256, 512, 1024, 2048, 4096]
 
@@ -195,11 +79,9 @@ def synthetic_calibration():
     }
 
 
-# A calibration this suite's reference machine (i7-10750H, RTX 3060 Laptop,
-# CUDA build) measured, kept verbatim so the routing tests also run on real
-# numbers. Its CPU float32 series is flat from n=64 to n=128, where the GEMM
-# starts threading; the tests that must not depend on that step also run on
-# _smoothed_real_calibration, which has none.
+# What calibrate() measured on an i7-10750H with an RTX 3060 Laptop. Its float32
+# CPU series is flat from n = 64 to 128, where matmul starts threading; tests that
+# must not depend on that step also run on _smoothed_real_calibration.
 _REAL_SIZES = [16, 32, 38, 45, 54, 64, 128, 256, 512, 1024, 2048, 4096]
 _REAL_SERIES = {
     "cpu32": [4.3e-6, 2.10e-5, 3.24e-5, 4.90e-5, 7.59e-5, 1.278e-4, 1.305e-4,
@@ -267,12 +149,11 @@ _SQUARE_NS = sorted(
 )
 
 
-# --- routing: the four auto-mode acceptance points (pure, CPU-only) ----------
+# --- Where auto sends a host product. ---
 
 
 def test_f64_host_cpu():
-    # The FP64 trap (rule 2): float64 GEMM never auto-routes to the GPU at any
-    # size, decided BEFORE any table lookup. Holds at every grid size.
+    # Consumer GPUs run float64 at a small fraction of their float32 speed.
     table = synthetic_calibration()
     for n in (256, 1024, 4096):
         got = policy.choose_backend("float64", n, n, n, calibration=table, backend="auto")
@@ -280,9 +161,8 @@ def test_f64_host_cpu():
 
 
 def test_f32_256_host_cpu():
-    # Host f32 n=256 stays on the CPU: the GPU compute + H2D/D2H round trip +
-    # fixed staging floor (~0.93ms) exceeds the honest CPU time (~0.61ms). This
-    # is the point a single-GFLOP/s model gets wrong.
+    # The GPU's compute alone is faster here, but the copies and the fixed cost
+    # bring it to 0.93 ms against the CPU's 0.61 ms.
     table = synthetic_calibration()
     got = policy.choose_backend("float32", 256, 256, 256, calibration=table, backend="auto")
     assert got == "cpu"
@@ -400,8 +280,7 @@ def test_host_route_needs_compute_alone_to_win():
 
 
 def test_set_backend_forces_cpu():
-    # A forced "cpu" backend wins within rules 1-2: it stays CPU even when the
-    # table favors the GPU (large-n f32).
+    # The table favors the GPU at this size.
     table = synthetic_calibration()
     got = policy.choose_backend("float32", 4096, 4096, 4096, calibration=table, backend="cpu")
     assert got == "cpu"
@@ -421,18 +300,13 @@ def test_set_backend_forces_cuda_routing():
 
 
 def test_set_backend():
-    # The wrapper-level set_backend (the override half of routing). cpu/auto succeed and
-    # return None; an out-of-set value raises ValueError naming the allowed set;
-    # on a CPU-only build "cuda" raises the VERBATIM "cuda backend requested but
-    # <reason>" RuntimeError (the same token to_device raises -- the contract is
-    # the literal string, matched on its prefix here). The module-global _backend
-    # is restored to "auto" in a finally so this test cannot leak a forced backend
-    # into any later test in the same process (the global is process-wide state).
+    # "cpu" and "auto" are taken, an unknown name raises and lists the choices, and
+    # "cuda" on a CPU-only build says why it can't.
     try:
         assert pg.set_backend("cpu") is None
-        assert pg._backend == "cpu"
+        assert pg._routing._backend == "cpu"
         assert pg.set_backend("auto") is None
-        assert pg._backend == "auto"
+        assert pg._routing._backend == "auto"
 
         with pytest.raises(ValueError) as ei:
             pg.set_backend("gpu")
@@ -446,24 +320,20 @@ def test_set_backend():
         else:
             # on an ON build with a usable device the forced choice is accepted
             assert pg.set_backend("cuda") is None
-            assert pg._backend == "cuda"
+            assert pg._routing._backend == "cuda"
     finally:
         pg.set_backend("auto")
 
 
-# Child for the PEREGRINE_BACKEND env-before-import test. It asserts the override
-# reached the module BEFORE trusting any behavior (the test_fallback.py shape:
-# the child verifies the env actually took effect, so a missed override fails
-# loudly rather than passing vacuously). PEREGRINE_BACKEND is read once at import into
-# pg._backend, so the child checks that global AND that a host f32 dispatch stays
-# on the CPU under PEREGRINE_BACKEND=cpu (it returns an ndarray, not a pg.Array).
+# PEREGRINE_BACKEND is read once, at import, so this runs in a child, which first
+# checks that the setting arrived.
 _ENV_BACKEND_SCRIPT = """\
 import numpy as np
 
 import peregrine as pg
 
 # the override must have reached the module global at import
-assert pg._backend == "cpu", repr(pg._backend)
+assert pg._routing._backend == "cpu", repr(pg._routing._backend)
 
 # and a host f32 product stays on the CPU: a host ndarray result, never an Array
 a = np.ones((64, 64), dtype=np.float32)
@@ -475,15 +345,7 @@ assert out.shape == (64, 64) and out.dtype == np.float32
 
 
 def test_env_backend(tmp_path):
-    # PEREGRINE_BACKEND maps to the backend at import. The variable MUST be in
-    # the environment before the process starts (the dispatch policy reads it once
-    # at import, exactly like PEREGRINE_DISABLE_AVX2 in test_fallback.py), so this spawns
-    # a child with a FULL env copy plus the override merged in -- a stripped env
-    # breaks Windows DLL resolution -- rather than monkeypatching in-process. The
-    # child asserts the override reached pg._backend before trusting the result;
-    # its stderr surfaces in the assertion message so a child failure reads as
-    # itself. PEREGRINE_CACHE_DIR is redirected to a tmp dir so the child never touches
-    # the real per-user cache even if a dispatch were to read it.
+    # A full copy of the environment: Windows needs it to find the OpenMP runtime.
     env = dict(os.environ, PEREGRINE_BACKEND="cpu", PEREGRINE_CACHE_DIR=str(tmp_path))
     p = subprocess.run(
         [sys.executable, "-c", _ENV_BACKEND_SCRIPT],
@@ -495,11 +357,7 @@ def test_env_backend(tmp_path):
     assert p.returncode == 0, p.stderr
 
 
-# Child for the import-laziness guard. It imports peregrine at a fresh, empty
-# PEREGRINE_CACHE_DIR and asserts NO cache file appeared: the import must run no
-# calibration and read no cache (the <50ms lazy contract). The cache file is
-# created only by an explicit calibrate() or by a dispatch that consults a present
-# GPU's crossover -- never by `import peregrine` itself.
+# Importing peregrine must not measure anything or write a cache file.
 _IMPORT_LAZY_SCRIPT = """\
 import os
 import sys
@@ -514,18 +372,12 @@ new = after - before
 assert new == set(), "import created cache files: " + repr(new)
 # the lazy default is "auto" -- import read PEREGRINE_BACKEND (absent here) and nothing
 # else; no cache, no calibration ran
-assert pg._backend == "auto", repr(pg._backend)
+assert pg._routing._backend == "auto", repr(pg._routing._backend)
 """
 
 
 def test_import_no_calibration(tmp_path):
-    # A bare `import peregrine` runs no calibration and reads/writes no
-    # cache (the import budget is <50ms; calibration and the cache read are lazy).
-    # Run in a subprocess so the import is genuinely fresh -- an in-process import
-    # is already cached and could not observe import-time side effects. The child
-    # points PEREGRINE_CACHE_DIR at a fresh empty tmp dir and asserts no file appears
-    # after the import; the cache materializes only on an explicit calibrate() or a
-    # GPU-routed dispatch, never at import.
+    # In a child, because this process has already imported it.
     env = dict(os.environ, PEREGRINE_CACHE_DIR=str(tmp_path))
     p = subprocess.run(
         [sys.executable, "-c", _IMPORT_LAZY_SCRIPT, str(tmp_path)],
@@ -541,13 +393,7 @@ def test_import_no_calibration(tmp_path):
 
 @gpu
 def test_live_crossover(tmp_path, monkeypatch):
-    # Live, @gpu: on a fresh ON build, an actual calibrate() on the real
-    # RTX 3060 must complete within budget, return gpu + transfer entries (a true
-    # GPU-signature cache), and the four routing crossover points must hold when
-    # the policy is fed the REAL measured numbers -- not the synthetic table. This
-    # is the end-to-end check of calibration and routing on hardware: every other routing test
-    # uses constructed numbers, this one proves the live device reproduces the
-    # contract. Isolated to a tmp cache dir so the real per-user cache is untouched.
+    # The routing tests above use made-up numbers; this one calibrates the device.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
 
     start = time.perf_counter()
@@ -589,15 +435,8 @@ def test_live_crossover(tmp_path, monkeypatch):
             == "cpu"
         ), f"live f64 host n={n} must stay on cpu"
 
-    # The transfer-cost ordering, on real numbers: at EVERY measured size the
-    # host decision adds the H2D+D2H round trip and the fixed staging floor on
-    # top of the compute comparison, so it can never pick cuda where the GPU's
-    # compute alone loses. This holds regardless of the absolute CPU-time
-    # magnitude (it falls straight out of the transfer time and the fitted fixed
-    # cost both being >= 0 in the policy). The exact small-n host->cpu point is
-    # asserted on the synthetic table (test_f32_256_host_cpu), where the CPU
-    # baseline is honest by construction; here the live CPU grid only has to be
-    # internally consistent, which the inequality checks.
+    # The host decision adds the transfers and the fixed cost to the comparison, so
+    # it can never pick the GPU where the GPU's compute alone loses.
     for n in measured_ns:
         host = policy.choose_backend("float32", n, n, n, calibration=cal, backend="auto")
         assert not (host == "cuda" and _compute_only(cal, n, n, n) == "cpu"), (
@@ -665,13 +504,8 @@ def test_schema_mismatch(tmp_path):
 
 
 def test_malformed_body_recalibrate(tmp_path):
-    # A cache that parses, carries the right schema AND the running signature, but
-    # whose BODY is structurally malformed -> None (recalibrate / static), never a
-    # partial dict reaching choose_backend. This is the corruption class the
-    # schema+signature gate alone passes: a truncated file, a non-atomic external
-    # writer, or a foreign tool can stamp the matching schema and signature onto a
-    # broken body. Each variant below must collapse to None like every other
-    # rejection, and the resulting static path must not raise.
+    # Right schema and signature, broken body: a truncated file or another program's
+    # write. It must read as no cache.
     sig = "synthetic|test|table"
     path = str(tmp_path / "calibration.json")
 
@@ -731,9 +565,7 @@ def test_malformed_body_recalibrate(tmp_path):
         _write_cache_file(path, bad)
         assert policy._load_cache(path, sig) is None, (series, dt)
 
-    # the load-bearing consequence: with the cache rejected to None, the dispatch
-    # path falls back to the conservative static choice and does NOT crash, for
-    # every dtype -- the fail-safe contract of the cache read.
+    # Without a cache, auto stays on the CPU.
     for dtype in ("float32", "float64"):
         assert (
             policy.choose_backend(dtype, 256, 256, 256, calibration=None, backend="auto")
@@ -796,25 +628,14 @@ def test_cache_dir_override(tmp_path, monkeypatch):
     assert "peregrine" in default.lower()
 
 
-# --- calibrate() measures under budget; CPU-only omits gpu/transfer ---
+# --- What calibrate() measures. ---
 #
-# These exercise the live calibrate() measurement on whatever build is present.
-# On the CPU-only build (the dominant gate) they measure the CPU grid only; on a
-# fresh ON build the gpu/transfer keys appear and the relevant assertions adapt.
-# Every one redirects PEREGRINE_CACHE_DIR to a tmp_path so the real per-user cache is
-# never read or written. A small budget_seconds keeps them fast: the grid stops
-# adding larger sizes once the budget projects to breach, so a handful of small
-# sizes are measured in a couple of seconds while still proving the full path.
+# A small budget_seconds keeps these to a few small sizes.
 
 
 @pytest.mark.slow
 def test_calibrate_budget(tmp_path, monkeypatch):
-    # calibrate() returns a dict carrying the CPU grid and completes
-    # within its time budget. budget_seconds is a hard ceiling, not a tight bound:
-    # the loop measures a whole size before re-checking elapsed, so one in-flight
-    # size can run past the nominal budget. Assert a generous ceiling (the budget
-    # plus a wide margin for that final size) rather than the budget exactly --
-    # a tight bound would be the flaky kind this suite forbids.
+    # The budget is checked between sizes, so the last one may run past it.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     budget = 5.0
     start = time.perf_counter()
@@ -840,11 +661,7 @@ def test_calibrate_budget(tmp_path, monkeypatch):
 
 
 def test_cpu_only_calibrate(tmp_path, monkeypatch):
-    # On a CPU-only build calibrate() measures the CPU grid only and the
-    # returned dict has NO gpu and NO transfer key, so the policy treats the GPU
-    # as unavailable. This is the OFF-build contract (the dominant gate). On an ON
-    # build the keys are present instead -- assert that branch too so the test is
-    # meaningful on both builds rather than skipped on one.
+    # Without a device the table has no gpu or transfer series.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     result = calibrate.calibrate(force=True, budget_seconds=5.0)
     assert "cpu" in result
@@ -859,10 +676,6 @@ def test_cpu_only_calibrate(tmp_path, monkeypatch):
 
 
 def test_writes_cache(tmp_path, monkeypatch):
-    # A fresh calibrate() writes a valid schema-versioned JSON under the
-    # PEREGRINE_CACHE_DIR path. The written file parses as JSON, carries the policy
-    # SCHEMA and the running machine signature, and round-trips through
-    # policy._load_cache to a non-None dict (the read/write contract closes here).
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     result = calibrate.calibrate(force=True, budget_seconds=5.0)
 
@@ -880,12 +693,8 @@ def test_writes_cache(tmp_path, monkeypatch):
 
 
 def test_cache_reuse(tmp_path, monkeypatch):
-    # A second force=False call reuses the cache without re-measuring --
-    # the second-run-uses-cache contract. Prove it two ways: the cache file's
-    # mtime is unchanged across the second call (no rewrite happened), and the
-    # second call returns the same content as the first. A force=True call by
-    # contrast DOES rewrite, so the mtime advances -- the control that shows the
-    # mtime check is non-vacuous.
+    # The second call must reuse the file, which its unchanged mtime shows; force=True
+    # rewrites it.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     first = calibrate.calibrate(force=True, budget_seconds=5.0)
     path = policy._cache_path(first["signature"])
@@ -908,12 +717,7 @@ def test_cache_reuse(tmp_path, monkeypatch):
 
 
 def test_signature_distinct(tmp_path, monkeypatch):
-    # The machine signature a CPU-only run produces (gpu=none, driver=n/a)
-    # differs from a GPU-run signature on the SAME CPU. On the CPU-only build the
-    # helper emits the none/n/a GPU+driver components, so swapping in a real GPU
-    # name yields a strictly different string -- a CPU-only cache can never be
-    # mistaken for a GPU cache. The signature also embeds the package version, so
-    # it is stable run to run on the same build.
+    # A cache written without a GPU must not be read once there is one.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     sig = calibrate._machine_signature()
     cpu = calibrate._cpu_brand()
@@ -943,11 +747,8 @@ def test_signature_distinct(tmp_path, monkeypatch):
 
 
 def test_atomic_write(tmp_path, monkeypatch):
-    # The write half of the fail-safe cache: after calibrate() writes the cache there is no leftover
-    # *.tmp file in the cache dir and the target is a complete, parseable JSON.
-    # The write goes to a temp file in the same dir then os.replace -- a crash
-    # mid-write leaves the old file or the new, never a half-written one, and the
-    # temp is unlinked on any failure so none is ever left behind on success.
+    # Written to a temporary file and moved into place, so a crash leaves the old file
+    # or the new one.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
     result = calibrate.calibrate(force=True, budget_seconds=5.0)
 
@@ -967,12 +768,10 @@ def test_atomic_write(tmp_path, monkeypatch):
     assert leftover_again == [], "atomic overwrite must not leave a temp file"
 
 
-# --- per-process routing memos and the reset hook ---------------------------
+# --- What the router remembers. ---
 #
-# The auto router keeps the device verdict, the machine signature, and the loaded
-# calibration for the session, so a dispatch after the first does no file system
-# work, no registry read, no NVML load, and no CUDA call. The device and NVML are
-# stubbed through the package's own attributes so these run on every build.
+# After the first call it reads no file, no registry and no driver library. The
+# device and NVML are stubbed, so these run on every build.
 
 _FAKE_GPU = "Fake GPU 9000"
 _FAKE_DRIVER = "999.01"
@@ -981,16 +780,16 @@ _FAKE_DRIVER = "999.01"
 def _stub_gpu_machine(monkeypatch):
     """Make the package see a usable GPU; return the NVML call log."""
     nvml_calls = []
-    monkeypatch.setattr(pg, "has_cuda", lambda: True)
+    monkeypatch.setattr(pg._routing, "has_cuda", lambda: True)
     monkeypatch.setattr(
-        pg, "_cuda_device_probe", lambda: {"present": True, "name": _FAKE_GPU}
+        pg._routing, "_cuda_device_probe", lambda: {"present": True, "name": _FAKE_GPU}
     )
     monkeypatch.setattr(
         calibrate,
         "_nvml_driver_version",
         lambda: nvml_calls.append(1) or _FAKE_DRIVER,
     )
-    pg._reset_routing_state()
+    pg._routing._reset_routing_state()
     return nvml_calls
 
 
@@ -1016,7 +815,7 @@ def test_auto_dispatch_memoizes_calibration(tmp_path, monkeypatch):
     assert_matmul_close(pg.matmul(a, a), a @ a, a, a)
     assert loads == [(path, sig)]
     assert len(nvml_calls) == 1
-    assert pg._routing_calibration == payload
+    assert pg._routing._routing_calibration == payload
 
     # second auto dispatch: nothing touches the file system or NVML
     opened, stats = [], []
@@ -1045,7 +844,7 @@ def test_no_usable_cache_is_memoized(tmp_path, monkeypatch):
     pg.matmul(a, a)
     pg.matmul(a, a)
     assert len(loads) == 1
-    assert pg._routing_calibration is None
+    assert pg._routing._routing_calibration is None
 
 
 def test_reset_and_set_backend_invalidate(tmp_path, monkeypatch):
@@ -1061,14 +860,14 @@ def test_reset_and_set_backend_invalidate(tmp_path, monkeypatch):
     assert (len(loads), len(nvml_calls)) == (1, 1)
 
     # the reset hook drops the calibration and the signature
-    pg._reset_routing_state()
-    assert pg._routing_calibration is pg._UNSET
+    pg._routing._reset_routing_state()
+    assert pg._routing._routing_calibration is pg._routing._UNSET
     pg.matmul(a, a)
     assert (len(loads), len(nvml_calls)) == (2, 2)
 
     # set_backend drops the calibration only; the machine did not change
     pg.set_backend("auto")
-    assert pg._routing_calibration is pg._UNSET
+    assert pg._routing._routing_calibration is pg._routing._UNSET
     pg.matmul(a, a)
     assert (len(loads), len(nvml_calls)) == (3, 2)
 
@@ -1077,9 +876,9 @@ def test_reset_clears_cuda_reason():
     # has_cuda() answers from a memo after the first call; the reset hook is the
     # only way back to a fresh probe.
     pg.has_cuda()
-    assert pg._cuda_unavailable_reason.cache_info().currsize == 1
-    pg._reset_routing_state()
-    assert pg._cuda_unavailable_reason.cache_info().currsize == 0
+    assert pg._routing._cuda_unavailable_reason.cache_info().currsize == 1
+    pg._routing._reset_routing_state()
+    assert pg._routing._cuda_unavailable_reason.cache_info().currsize == 0
 
 
 def test_calibrate_replaces_memo(tmp_path, monkeypatch):
@@ -1096,19 +895,19 @@ def test_calibrate_replaces_memo(tmp_path, monkeypatch):
         "_measure_transfer",
         lambda sizes: {"h2d_gbps": 10.0, "d2h_gbps": 10.0, "fixed_overhead_s": 1e-5},
     )
-    monkeypatch.setattr(pg, "_routing_calibration", {"stale": True})
+    monkeypatch.setattr(pg._routing, "_routing_calibration", {"stale": True})
     result = calibrate.calibrate(force=True, budget_seconds=5.0)
-    assert pg._routing_calibration is result
+    assert pg._routing._routing_calibration is result
 
     # force=False on a valid cache installs the cache it returns
-    monkeypatch.setattr(pg, "_routing_calibration", pg._UNSET)
+    monkeypatch.setattr(pg._routing, "_routing_calibration", pg._routing._UNSET)
     again = calibrate.calibrate(force=False)
     assert again == result
-    assert pg._routing_calibration is again
+    assert pg._routing._routing_calibration is again
 
     loads = []
     monkeypatch.setattr(policy, "_load_cache", lambda p, s: loads.append(p))
-    monkeypatch.setattr(pg, "has_cuda", lambda: True)
+    monkeypatch.setattr(pg._routing, "has_cuda", lambda: True)
     a = np.ones((8, 8), dtype=np.float32)
     pg.matmul(a, a)
     assert loads == []
@@ -1211,7 +1010,7 @@ import numpy as np
 import peregrine as pg
 
 # PEREGRINE_BACKEND=cuda with no usable device imports cleanly ...
-assert pg._backend == "cuda", repr(pg._backend)
+assert pg._routing._backend == "cuda", repr(pg._routing._backend)
 assert not pg.has_cuda()
 try:
     pg.set_backend("cuda")
@@ -1254,10 +1053,9 @@ def test_env_cuda_without_device(tmp_path):
 
 
 def test_forced_cuda_without_device_in_process(monkeypatch):
-    # The same contract without a child, for the NameError this replaced: the
-    # CPU-only build has no device entries at all.
-    monkeypatch.setattr(pg, "_backend", "cuda")
-    monkeypatch.setattr(pg, "_cuda_unavailable_reason", lambda: "no device")
+    # The CPU-only build has no device entries to call.
+    monkeypatch.setattr(pg._routing, "_backend", "cuda")
+    monkeypatch.setattr(pg._routing, "_cuda_unavailable_reason", lambda: "no device")
     a = np.ones((4, 4), dtype=np.float32)
     with pytest.raises(RuntimeError) as ei:
         pg.matmul(a, a)
@@ -1267,15 +1065,15 @@ def test_forced_cuda_without_device_in_process(monkeypatch):
 def test_auto_routing_stops_after_cuda_fallback(monkeypatch):
     # Once a device op has failed and warned, auto mode keeps every later host
     # product on the CPU instead of handing it to the failing device again.
-    monkeypatch.setattr(pg, "has_cuda", lambda: True)
-    monkeypatch.setattr(pg, "_cuda_fallback_warned", False)
+    monkeypatch.setattr(pg._routing, "has_cuda", lambda: True)
+    monkeypatch.setattr(pg._routing, "_cuda_fallback_warned", False)
     # a calibration under which even an 8x8 host f32 product goes to the GPU
     table = synthetic_calibration()
     table["cpu"]["float32"] = [[n, 1.0] for n in _GRID]
     table["transfer"]["fixed_overhead_s"] = 0.0
-    monkeypatch.setattr(pg, "_routing_calibration", table)
+    monkeypatch.setattr(pg._routing, "_routing_calibration", table)
     a = np.ones((8, 8), dtype=np.float32)
-    assert pg._host_backend_for(a, a) == "cuda"
+    assert pg._routing._host_backend_for(a, a) == "cuda"
 
     uploads = []
 
@@ -1283,13 +1081,13 @@ def test_auto_routing_stops_after_cuda_fallback(monkeypatch):
         uploads.append(args)
         raise RuntimeError("cudaErrorLaunchFailure at fake.cu:1")
 
-    monkeypatch.setattr(pg, "_gemm_host_native", _failing_staged, raising=False)
+    monkeypatch.setattr(pg._routing, "_gemm_host_native", _failing_staged, raising=False)
     with pytest.warns(RuntimeWarning, match="falling back to cpu for this session"):
         got = pg.matmul(a, a)
     assert_matmul_close(got, a @ a, a, a)
     assert len(uploads) == 1
 
-    assert pg._host_backend_for(a, a) == "cpu"
+    assert pg._routing._host_backend_for(a, a) == "cpu"
     assert_matmul_close(pg.matmul(a, a), a @ a, a, a)
     assert len(uploads) == 1
 
@@ -1301,23 +1099,23 @@ def test_cpu_series_bypasses_router(tmp_path, monkeypatch):
     # The CPU series times the native kernel with the backend forced to cpu,
     # never pg.matmul's router, and the caller's backend comes back afterwards.
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(pg, "_backend", "cuda")
+    monkeypatch.setattr(pg._routing, "_backend", "cuda")
 
     def _router(*args):
         raise AssertionError("calibration must not consult the auto router")
 
     seen = []
-    real_native = pg._matmul_cpu
+    real_native = pg._routing._matmul_cpu
 
     def _native(a, b):
-        seen.append(pg._backend)
+        seen.append(pg._routing._backend)
         return real_native(a, b)
 
-    monkeypatch.setattr(pg, "_host_backend_for", _router)
-    monkeypatch.setattr(pg, "_matmul_cpu", _native)
+    monkeypatch.setattr(pg._routing, "_host_backend_for", _router)
+    monkeypatch.setattr(pg._routing, "_matmul_cpu", _native)
     calibrate.calibrate(force=True, budget_seconds=0)
     assert seen and set(seen) == {"cpu"}
-    assert pg._backend == "cuda"
+    assert pg._routing._backend == "cuda"
 
 
 def test_min_time_takes_minimum(monkeypatch):
