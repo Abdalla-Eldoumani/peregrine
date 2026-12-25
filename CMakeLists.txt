@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.26)
 project(peregrine LANGUAGES CXX)
 
+if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  message(FATAL_ERROR "Peregrine's kernels use AVX2, so it builds on x86-64 only.")
+endif()
+
 option(PG_ENABLE_CUDA "Build the CUDA backend (requires CUDA Toolkit 12.8)" OFF)
 option(PG_BUILD_CEILINGS "Build the dev-only hardware ceiling tool" OFF)
 option(PG_KERNEL_LISTINGS "Write assembly listings for the AVX2 kernel sources into the build tree" OFF)
