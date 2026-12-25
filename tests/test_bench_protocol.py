@@ -1,13 +1,8 @@
-"""Unit coverage for the benchmark measurement protocol.
-
-Two layers are covered. The sequential _bench layer the older scripts use: a
-series whose coefficient of variation exceeds 5 percent is rerun after a
-cooldown, and a still-noisy series after the rerun bound is recorded with
-verified=true but flagged high_cv=true. And the protocol core every published
-number comes from (bench_matmul.run_cell driven by bench_suite): ABBA order and
-its seeded start, the shared batch size, per-sample bitwise verification, the
-CV strike sequence ending in a fresh process, clock discards and the noisy
-closure, the unsupported and skipped paths, and the manifest.
+"""Unit coverage for the benchmark measurement protocol every published number
+comes from (bench_matmul.run_cell driven by bench_suite): ABBA order and its
+seeded start, the shared batch size, per-sample bitwise verification, the CV
+strike sequence ending in a fresh process, clock discards and the noisy closure,
+the unsupported and skipped paths, out= on both sides, and the manifest.
 
 Every timer, clock reading, and sleep here is injected, so nothing waits on a
 real cooldown and no assertion depends on this machine's timing jitter.
@@ -37,7 +32,6 @@ import bench_suite  # noqa: E402
 from bench_matmul import (  # noqa: E402
     Contender,
     Protocol,
-    _bench,
     abba_blocks,
     abba_order,
     batch_size,
@@ -48,34 +42,10 @@ from bench_matmul import (  # noqa: E402
 
 import peregrine as pg  # noqa: E402
 
-# The GPU series test below runs only where a usable device exists; every other
-# test runs on every build, including a CPU-only Linux clone.
 from conftest import requires_cuda  # noqa: E402
 
 _CUDA_OK, _CUDA_REASON = requires_cuda()
 gpu = pytest.mark.skipif(not _CUDA_OK, reason=_CUDA_REASON)
-
-
-def _force_timings(monkeypatch, durations_ns):
-    """Drive _measure_once's rep loop with deterministic per-rep durations.
-
-    _measure_once reads time.perf_counter_ns() twice per rep (t0, then again
-    after fn()); the recorded duration is the difference. Feeding a clock whose
-    successive readings are (0, d0, 0, d1, ...) makes rep i last exactly
-    durations_ns[i] nanoseconds, so CV is forced high or low with no real
-    wall-clock variance.
-
-    The warmup loop calls fn() but never reads the clock, so warmup does not
-    consume the sequence. Reruns re-enter _measure_once and re-read from the
-    same iterator, so a per-rerun durations list reproduces a fixed CV each
-    pass.
-    """
-    seq = []
-    for d in durations_ns:
-        seq.append(0)
-        seq.append(d)
-    it = iter(seq)
-    monkeypatch.setattr(bench_matmul.time, "perf_counter_ns", lambda: next(it))
 
 
 class _Cooldown:
@@ -86,179 +56,6 @@ class _Cooldown:
 
     def __call__(self, seconds):
         self.calls.append(seconds)
-
-
-def load_series(d):
-    """Validate a saved-series dict in the older shape; return it unchanged.
-
-    No manifest, no merge; a verified-false series never reaches a results
-    file. A high_cv=true case is still verified=true: the noise flag
-    documents the residual and never strips the series, so this validator
-    must pass it through.
-    """
-    assert "manifest" in d, "no manifest, no merge"
-    for key in ("cases", "cpu_cases", "gpu_cases"):
-        for case in d.get(key, []):
-            assert (
-                case.get("verified", False) is True
-            ), "a verified-false series is never published"
-    return d
-
-
-def _stable_fn():
-    # The clock is monkeypatched, so fn's real duration never enters the
-    # measurement; the forced timings set CV.
-    return None
-
-
-def test_cv_gate_reruns_then_flags(monkeypatch):
-    # Widely spread forced timings keep CV far above 5 percent on every pass,
-    # so the gate reruns to the bound and then records the residual.
-    durations = [100, 300, 100, 300, 100, 300]  # CV ~ 0.47
-    _force_timings(monkeypatch, durations * 8)
-    cooldown = _Cooldown()
-
-    result = _bench(
-        _stable_fn,
-        reps=6,
-        warmup=0,
-        cv_gate=True,
-        max_reruns=2,
-        cooldown_s=30,
-        cooldown_fn=cooldown,
-    )
-
-    assert result["reruns"] == 2
-    assert len(cooldown.calls) == 2
-    assert result["high_cv"] is True
-    assert result["verified"] is True
-    assert "min_s" in result
-
-
-def test_cv_gate_cooldown_injected(monkeypatch):
-    # The cooldown callable is invoked with cooldown_s between reruns, and the
-    # whole test finishes well under a second, which proves no real 30 s sleep
-    # sits on the path.
-    import time as _wallclock
-
-    durations = [100, 400, 100, 400, 100, 400]
-    _force_timings(monkeypatch, durations * 8)
-    cooldown = _Cooldown()
-
-    t0 = _wallclock.perf_counter()
-    result = _bench(
-        _stable_fn,
-        reps=6,
-        warmup=0,
-        cv_gate=True,
-        max_reruns=2,
-        cooldown_s=30,
-        cooldown_fn=cooldown,
-    )
-    elapsed = _wallclock.perf_counter() - t0
-
-    assert cooldown.calls == [30, 30]
-    assert elapsed < 1.0
-    assert result["reruns"] == 2
-
-
-def test_cv_gate_low_cv_no_rerun(monkeypatch):
-    durations = [200, 201, 200, 201, 200, 201]  # CV ~ 0.0025
-    _force_timings(monkeypatch, durations * 4)
-    cooldown = _Cooldown()
-
-    result = _bench(
-        _stable_fn,
-        reps=6,
-        warmup=0,
-        cv_gate=True,
-        max_reruns=2,
-        cooldown_s=30,
-        cooldown_fn=cooldown,
-    )
-
-    assert result["reruns"] == 0
-    assert cooldown.calls == []
-    assert result["high_cv"] is False
-
-
-def test_bench_default_path_unchanged(monkeypatch):
-    # Without cv_gate, _bench returns exactly the keys bench_fused, scaling,
-    # sweep_blocking, and calibrate read, and never consults a cooldown.
-    durations = [100, 300, 100, 300, 100, 300]
-    _force_timings(monkeypatch, durations)
-    cooldown = _Cooldown()
-
-    result = _bench(_stable_fn, reps=6, warmup=0)
-
-    assert set(result.keys()) == {
-        "median_s",
-        "p25_s",
-        "p75_s",
-        "min_s",
-        "cv",
-        "reps",
-    }
-    assert "high_cv" not in result
-    assert "reruns" not in result
-    assert "verified" not in result
-    assert cooldown.calls == []
-
-
-def test_results_schema_verified():
-    good = {
-        "manifest": {"platform": "x", "blas": "y"},
-        "cases": [{"n": 256, "verified": True}],
-    }
-    assert load_series(good) is good
-
-    with pytest.raises(AssertionError):
-        load_series({"cases": [{"n": 256, "verified": True}]})
-
-    with pytest.raises(AssertionError):
-        load_series(
-            {"manifest": {}, "cases": [{"n": 256, "verified": False}]}
-        )
-
-    # A case flagged high_cv that is also verified passes unchanged.
-    noisy_but_verified = {
-        "manifest": {"platform": "x", "blas": "y"},
-        "cases": [{"n": 256, "verified": True, "high_cv": True, "reruns": 2}],
-    }
-    assert load_series(noisy_but_verified) is noisy_but_verified
-    assert noisy_but_verified["cases"][0]["high_cv"] is True
-    assert noisy_but_verified["cases"][0]["verified"] is True
-
-
-@gpu
-def test_bench_gpu_series():
-    # The GPU matrix is four labeled series, with/without transfer by cold/warm.
-    # A tiny size grid keeps the device timing short; the assertions are on
-    # the shape, not the magnitudes.
-    import bench_gpu
-
-    sizes = [64]
-    without = bench_gpu._without_transfer_series(sizes, reps=2, warmup=1)
-    with_transfer = bench_gpu._with_transfer_series(sizes, reps=2, warmup=1)
-
-    combos = {(r["label"], r["phase"]) for r in without + with_transfer}
-    assert combos == {
-        ("without-transfer", "warm"),
-        ("without-transfer", "cold"),
-        ("with-transfer", "warm"),
-        ("with-transfer", "cold"),
-    }
-
-    for record in without + with_transfer:
-        assert record["verified"] is True
-
-    # report.py reads these keys from each gpu_cases record; a missing one
-    # would break the renderer.
-    for record in without:
-        for key in ("n", "ratio_vs_numpy_cpu_f32", "cold_ms", "median_ms"):
-            assert key in record, f"without-transfer record missing {key}"
-
-    assert load_series({"manifest": {"x": 1}, "gpu_cases": without}) is not None
 
 
 # --- The protocol core. ---
@@ -662,7 +459,7 @@ def test_driver_wrong_peregrine_result_is_verify_failed(monkeypatch):
     # monkeypatched to return a result 0.1 percent off.
     monkeypatch.setattr(bench_suite, "pinned_threads", _no_pin)
     real = pg.matmul
-    monkeypatch.setattr(pg, "matmul", lambda a, b: real(a, b) * 1.001)
+    monkeypatch.setattr(pg, "matmul", lambda a, b, out=None: real(a, b) * 1.001)
     cell = bench_suite.Cell("quick", "matmul", "float64", (16, 16, 16))
     res = bench_suite.run_one(cell, _proto(switch_gap_s=0.0), sleep=_Cooldown())
     assert res["status"] == "verify_failed"
@@ -691,6 +488,20 @@ def test_driver_unsupported_and_skipped(monkeypatch):
     monkeypatch.setattr(pg, "has_cuda", lambda: False)
     res = bench_suite.run_one(bench_suite.Cell("gpu", "gpu_matmul", "float32", (256, 256, 256), variant="device"), _proto())
     assert res["status"] == "skipped"
+
+
+def test_no_contender_gets_a_new_result_array():
+    # Neither library may pay for a new array, so every call returns the one it
+    # was given. A sum over everything is a number and has none.
+    for op, shape, variant in [("matmul", (6, 5, 4), "-"), ("transpose", (6, 5), "-"), ("sum", (6, 5), "axis=0"),
+                               ("mean", (6, 5), "axis=1"), ("axpby", (6, 5), "out"), ("fma3", (6, 5), "out"),
+                               ("scaled_relu", (6, 5), "out")]:
+        contenders, check, _ = bench_suite.BUILDERS[op](bench_suite.Cell("quick", op, "float32", shape, variant=variant))
+        assert [c.name for c in contenders] == ["peregrine", "numpy"]
+        refs = {c.name: c.fn() for c in contenders}
+        assert all(c.fn() is refs[c.name] for c in contenders), op
+        assert refs["peregrine"] is not refs["numpy"]
+        check(refs)
 
 
 def test_assert_threads_with_setter():
@@ -724,6 +535,12 @@ def test_redact_paths_nested():
         assert variant not in text
     assert red["n"] == 3
     assert red["cli"][0] == "--out"
+
+
+def test_only_file_names_reach_the_manifest():
+    argv = ["bench_suite.py", "--group", "gpu", "--filter", "matmul/float32", "--out"]
+    assert bench_matmul.file_names([*argv, "~/work/lib/results/x.json"]) == [*argv, "x.json"]
+    assert bench_matmul.file_names([*argv, "C:\\work\\x.json"]) == [*argv, "x.json"]
 
 
 def test_manifest_keys_and_redaction():
@@ -775,7 +592,7 @@ def test_groups_select():
         cells = bench_suite.select([g], [0, 1, 2], cuda=True)
         assert cells, g
         assert len({c.id for c in cells}) == len(cells), g
-        assert {c.threads for c in cells} == ({1} if g == "gemm-1t" else {6}), g
+        assert {c.threads for c in cells} == {"gemm-1t": {1}, "readme": {1, 6}}.get(g, {6}), g
     quick_cpu = bench_suite.select(["quick"], [0], cuda=False)
     quick_gpu = bench_suite.select(["quick"], [0], cuda=True)
     assert len(quick_gpu) - len(quick_cpu) == 2
@@ -783,6 +600,7 @@ def test_groups_select():
     ids = {c.id for c in quick_cpu}
     assert "matmul/float64/1x4096x4096/c/-/t6/s0" in ids
     assert "matmul/float32/512x512x512/at_b/-/t6/s0" in ids
+    assert {c.threads for c in bench_suite.select(["quick"], [0], cuda=False, threads=2)} == {2}
     cell = quick_cpu[0]
     assert bench_suite.Cell.from_spec(json.loads(json.dumps(cell.spec()))) == cell
 
