@@ -1,17 +1,17 @@
 cff-version: 1.2.0
 message: "If you use Peregrine in your work, please cite it as below."
-title: "Peregrine: heterogeneous linear algebra for Python"
+title: "Peregrine: matrix products for NumPy arrays with the same bits on any number of threads"
 type: software
 authors:
-  - family-names: "ElDoumani"
+  - family-names: "Eldoumani"
     given-names: "Abdalla"
-version: "3.1.0"
+version: "3.2.0"
 license: MIT
 repository-code: "https://github.com/Abdalla-Eldoumani/peregrine"
 abstract: >-
-  Peregrine is a linear algebra library for Python with AVX2 CPU kernels and a
-  CUDA backend behind a zero-copy, NumPy-compatible API, with per-machine
-  calibrated routing between the CPU and the GPU.
+  Peregrine is a linear algebra library for Python with its own AVX2 kernels and
+  an optional CUDA backend. It reads NumPy arrays in place, and on the CPU a
+  matrix product has the same bits at any thread count.
 keywords:
   - linear algebra
   - matrix multiplication
