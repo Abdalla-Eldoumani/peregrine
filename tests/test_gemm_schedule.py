@@ -38,7 +38,7 @@ def _cpu_and_defaults():
     # A CUDA build may auto-route a float32 product to the device; the schedule
     # under test is the CPU engine's. The blocking and the thread setting are
     # process-wide, so both are put back whatever the test does.
-    prev_backend = pg._backend
+    prev_backend = pg._routing._backend
     prev_threads = pg.get_num_threads()
     saved = {f32: pg._core._get_gemm_blocking(f32=f32) for f32 in (False, True)}
     pg.set_backend("cpu")
