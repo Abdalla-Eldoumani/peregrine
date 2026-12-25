@@ -16,7 +16,7 @@ template <typename T>
 void transpose_avx2(const T* a, T* out, int64_t m, int64_t n);
 
 // Threading for transpose_avx2, in bytes of out; threads take bands of W rows
-// of out. Median pg.transpose call, teams forced to 1, 2, 3, 6: f32 64x64 (16
+// of out. Median time of pg.transpose, teams forced to 1, 2, 3, 6: f32 64x64 (16
 // KiB) 1.16 us alone, 1.14 with 3; f64 64x64 (32 KiB) 2.01 alone, 1.53 with 4
 // (the most it gets); f32 128x128 3.95 alone, 1.73 with 6.
 inline constexpr double TRANSPOSE_SERIAL_BELOW_BYTES = 32768.0;
