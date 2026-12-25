@@ -68,7 +68,7 @@
    "--clock-ceiling",
    "200",
    "--out",
-   "~/projects/serious-stuff/low-level/peregrine/benchmarks/results/local/v3.1/p9/overhead_cpu_s0.json",
+   "overhead_cpu_s0.json",
    "--group",
    "overhead",
    "--seeds",
