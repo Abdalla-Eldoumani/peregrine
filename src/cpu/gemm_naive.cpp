@@ -1,5 +1,6 @@
 #include "cpu/gemm_naive.hpp"
 
+#include "cpu/gemm_order.hpp"
 #include "cpu/threads.hpp"
 
 #include <algorithm>
@@ -18,9 +19,8 @@ void gemm_naive(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b
         return; // NumPy semantics: (m, 0) @ (0, n) is an m x n zero matrix
     }
 
-    // 64 rows of B at f64 is 64 * n * 8 bytes; for n <= 4096 the panel stays
-    // inside L2 on Comet Lake, which is the machine this blocks for.
-    constexpr int64_t KB = 64;
+    // The columns of C one chain sums at a time, on the stack.
+    constexpr int64_t W = 512;
 
     const int nt = call_threads();
     const unsigned csr = mxcsr();
@@ -29,26 +29,34 @@ void gemm_naive(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b
 #endif
     {
         const mxcsr_scope fp(csr);
+        T sum[W];
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
         for (int64_t i = 0; i < m; ++i) {
-            T* ci = c + i * n;
-            for (int64_t k0 = 0; k0 < k; k0 += KB) {
-                const int64_t k1 = std::min(k0 + KB, k);
-                for (int64_t p = k0; p < k1; ++p) {
-                    const T aval = a[i * rs_a + p * cs_a];
-                    const T* bp = b + p * rs_b;
-                    // The same arithmetic either way; the unit-stride form is
-                    // the one the compiler vectorizes.
-                    if (cs_b == 1) {
-                        for (int64_t j = 0; j < n; ++j) {
-                            ci[j] += aval * bp[j];
+            for (int64_t j0 = 0; j0 < n; j0 += W) {
+                const int64_t w = std::min(W, n - j0);
+                T* ci = c + i * n + j0;
+                for (int64_t p0 = 0; p0 < k; p0 += CHAIN_K) {
+                    const int64_t p1 = std::min(p0 + CHAIN_K, k);
+                    std::fill_n(sum, w, T(0));
+                    for (int64_t p = p0; p < p1; ++p) {
+                        const T aval = a[i * rs_a + p * cs_a];
+                        const T* bp = b + p * rs_b + j0 * cs_b;
+                        // The same arithmetic either way; the unit-stride form is
+                        // the one the compiler vectorizes.
+                        if (cs_b == 1) {
+                            for (int64_t j = 0; j < w; ++j) {
+                                sum[j] += aval * bp[j];
+                            }
+                        } else {
+                            for (int64_t j = 0; j < w; ++j) {
+                                sum[j] += aval * bp[j * cs_b];
+                            }
                         }
-                    } else {
-                        for (int64_t j = 0; j < n; ++j) {
-                            ci[j] += aval * bp[j * cs_b];
-                        }
+                    }
+                    for (int64_t j = 0; j < w; ++j) {
+                        ci[j] += sum[j];
                     }
                 }
             }
