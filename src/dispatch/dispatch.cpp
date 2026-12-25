@@ -3,12 +3,14 @@
 #include "cpu/fused.hpp"
 #include "cpu/gemm_blis.hpp"
 #include "cpu/gemm_naive.hpp"
+#include "cpu/gemm_order.hpp"
 #include "cpu/gemm_skinny.hpp"
 #include "cpu/gemm_small.hpp"
 #include "cpu/reduce.hpp"
 #include "cpu/transpose.hpp"
 
 #include <algorithm>
+#include <memory>
 
 #if defined(PG_HAS_CUDA)
 namespace pg::cuda {
@@ -57,9 +59,35 @@ gemm_path choose_gemm_path(int64_t m, int64_t k, int64_t n, bool avx2_fma) noexc
     return gemm_path::packed;
 }
 
+namespace {
+
+// C over at most RANGE_K steps of k is one kernel call; over more it is the sum
+// of two halves, each found the same way. m * n is tiny beside the operands
+// there, so the second half's buffer costs little.
+template <typename T, typename Kernel>
+void halves(const Kernel& kernel, const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, int64_t cs_b,
+            T* c, int64_t m, int64_t k, int64_t n) {
+    if (k <= cpu::RANGE_K) {
+        kernel(a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
+        return;
+    }
+    const int64_t left = (k / cpu::RANGE_K + 1) / 2 * cpu::RANGE_K;
+    halves(kernel, a, rs_a, cs_a, b, rs_b, cs_b, c, m, left, n);
+    const std::unique_ptr<T[]> right(new T[static_cast<size_t>(m) * static_cast<size_t>(n)]);
+    halves(kernel, a + left * cs_a, rs_a, cs_a, b + left * rs_b, rs_b, cs_b, right.get(), m, k - left, n);
+    for (int64_t i = 0; i < m * n; ++i) {
+        c[i] += right[i];
+    }
+}
+
+} // namespace
+
 template <typename T>
 void matmul(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, int64_t cs_b,
             T* c, int64_t m, int64_t k, int64_t n) {
+    if (m == 0 || n == 0) {
+        return;
+    }
     // NumPy gives a length-1 dim any stride (it never moves the pointer, and the
     // contiguity and alignment flags ignore it). Unit stride reads the same
     // elements and lets the kernels take a contiguous reading.
@@ -75,24 +103,26 @@ void matmul(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, in
     }
     // The features are memoized at import and already fold in
     // PEREGRINE_DISABLE_AVX2, so a forced fallback routes here exactly as a CPU
-    // without AVX2 would. The kernels share the signature, so the call crosses
-    // the TU boundary with no adapter and no AVX2 codegen leaking into this
-    // fallback-linked unit.
+    // without AVX2 would.
     const auto& f = cpu::detect();
+    const auto run = [&](const auto& kernel) { halves(kernel, a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n); };
     switch (choose_gemm_path(m, k, n, f.avx2 && f.fma)) {
     case gemm_path::packed:
-        cpu::gemm_blis<T>(a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
+        run(cpu::gemm_blis<T>);
         return;
     case gemm_path::small:
         cpu::gemm_small<T>(a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
         return;
-    case gemm_path::skinny:
-        cpu::gemm_skinny<T>(a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
+    case gemm_path::skinny: {
+        // Half of an operand too big for L3 still has to come from DRAM.
+        const bool stream = cpu::skinny_streams<T>(m, k, n);
+        run([stream](auto... args) { cpu::gemm_skinny<T>(args..., stream); });
         return;
+    }
     case gemm_path::naive:
         break;
     }
-    cpu::gemm_naive<T>(a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
+    run(cpu::gemm_naive<T>);
 }
 
 template void matmul<float>(const float*, int64_t, int64_t, const float*, int64_t, int64_t,
