@@ -122,26 +122,35 @@ bool same_dims(PyObject* x, PyObject* y) {
 
 // The out= predicate: the result's exact shape and dtype, writeable, and the
 // same layout rules as an operand.
-bool is_out(PyObject* o, int type, npy_intp d0, npy_intp d1) {
+bool is_out(PyObject* o, int type, int nd, const npy_intp* dims) {
     if (!PyArray_CheckExact(o)) {
         return false;
     }
     PyArrayObject* a = as_array(o);
-    return PyArray_NDIM(a) == 2 && PyArray_TYPE(a) == type && PyArray_ISNOTSWAPPED(a) &&
-           PyArray_CHKFLAGS(a, NPY_ARRAY_ALIGNED | NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE) &&
-           PyArray_DIM(a, 0) == d0 && PyArray_DIM(a, 1) == d1;
+    if (PyArray_NDIM(a) != nd || PyArray_TYPE(a) != type || !PyArray_ISNOTSWAPPED(a) ||
+        !PyArray_CHKFLAGS(a, NPY_ARRAY_ALIGNED | NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE)) {
+        return false;
+    }
+    for (int i = 0; i < nd; ++i) {
+        if (PyArray_DIM(a, i) != dims[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
-// Address-range overlap of two C- or F-contiguous 2-D arrays. Such an array
-// occupies exactly d0*d1*itemsize bytes from its data pointer whatever strides
+// Address-range overlap of two C- or F-contiguous arrays. Such an array
+// occupies exactly size * itemsize bytes from its data pointer whatever strides
 // its length-1 dims carry, so the range is exact, matching np.may_share_memory.
 bool overlaps(PyObject* x, PyObject* y) {
     auto range = [](PyObject* o, std::uintptr_t& lo, std::uintptr_t& hi) {
         PyArrayObject* a = as_array(o);
+        std::uintptr_t bytes = static_cast<std::uintptr_t>(PyArray_ITEMSIZE(a));
+        for (int i = 0; i < PyArray_NDIM(a); ++i) {
+            bytes *= static_cast<std::uintptr_t>(PyArray_DIM(a, i));
+        }
         lo = reinterpret_cast<std::uintptr_t>(PyArray_DATA(a));
-        hi = lo + static_cast<std::uintptr_t>(PyArray_DIM(a, 0)) *
-                      static_cast<std::uintptr_t>(PyArray_DIM(a, 1)) *
-                      static_cast<std::uintptr_t>(PyArray_ITEMSIZE(a));
+        hi = lo + bytes;
     };
     std::uintptr_t xlo, xhi, ylo, yhi;
     range(x, xlo, xhi);
@@ -312,11 +321,11 @@ PyObject* matmul_typed(PyObject* const* args) {
     if (PyArray_DIM(as_array(b), 0) != k || !route_to_cpu(type, m, k, n)) {
         return not_implemented();
     }
+    npy_intp dims[2] = {m, n};
     // A product cannot be computed in place, so out must be disjoint from both.
-    if (out != Py_None && (!is_out(out, type, m, n) || overlaps(out, a) || overlaps(out, b))) {
+    if (out != Py_None && (!is_out(out, type, 2, dims) || overlaps(out, a) || overlaps(out, b))) {
         return not_implemented();
     }
-    npy_intp dims[2] = {m, n};
     PyObject* r = result_array(out, type, 2, dims);
     if (r == nullptr) {
         return not_implemented();
@@ -329,14 +338,18 @@ PyObject* matmul_typed(PyObject* const* args) {
 }
 
 template <typename T>
-PyObject* transpose_typed(PyObject* a) {
-    if (!is_operand(a, npy_type<T>())) {
+PyObject* transpose_typed(PyObject* a, PyObject* out) {
+    constexpr int type = npy_type<T>();
+    if (!is_operand(a, type)) {
         return not_implemented();
     }
     const npy_intp m = PyArray_DIM(as_array(a), 0);
     const npy_intp n = PyArray_DIM(as_array(a), 1);
     npy_intp dims[2] = {n, m};
-    PyObject* r = result_array(Py_None, npy_type<T>(), 2, dims);
+    if (out != Py_None && (!is_out(out, type, 2, dims) || overlaps(out, a))) {
+        return not_implemented();
+    }
+    PyObject* r = result_array(out, type, 2, dims);
     if (r == nullptr) {
         return not_implemented();
     }
@@ -348,7 +361,7 @@ PyObject* transpose_typed(PyObject* a) {
 // wrapper's total / count does under NumPy's scalar rules: dividing in double
 // and rounding afterwards gives different float32 bits once count exceeds 2**24.
 template <typename T>
-PyObject* reduce_typed(PyObject* a, int axis, bool mean) {
+PyObject* reduce_typed(PyObject* a, int axis, PyObject* out, bool mean) {
     constexpr int type = npy_type<T>();
     if (!is_operand(a, type)) {
         return not_implemented();
@@ -357,6 +370,9 @@ PyObject* reduce_typed(PyObject* a, int axis, bool mean) {
     const npy_intp n = PyArray_DIM(as_array(a), 1);
     const bool release = m * n >= kElementGilWork;
     if (axis < 0) {
+        if (out != Py_None) {
+            return not_implemented();
+        }
         T s = 0;
         try {
             nogil g(release);
@@ -375,7 +391,10 @@ PyObject* reduce_typed(PyObject* a, int axis, bool mean) {
         return r;
     }
     npy_intp len = axis == 0 ? n : m;
-    PyObject* r = result_array(Py_None, type, 1, &len);
+    if (out != Py_None && (!is_out(out, type, 1, &len) || overlaps(out, a))) {
+        return not_implemented();
+    }
+    PyObject* r = result_array(out, type, 1, &len);
     if (r == nullptr) {
         return not_implemented();
     }
@@ -402,7 +421,7 @@ PyObject* axpby_typed(PyObject* const* args) {
     }
     npy_intp dims[2] = {PyArray_DIM(as_array(x), 0), PyArray_DIM(as_array(x), 1)};
     if (out != Py_None &&
-        (!is_out(out, type, dims[0], dims[1]) || !alias_ok(x, out) || !alias_ok(y, out))) {
+        (!is_out(out, type, 2, dims) || !alias_ok(x, out) || !alias_ok(y, out))) {
         return not_implemented();
     }
     PyObject* r = result_array(out, type, 2, dims);
@@ -428,7 +447,7 @@ PyObject* fma3_typed(PyObject* const* args) {
         return not_implemented();
     }
     npy_intp dims[2] = {PyArray_DIM(as_array(x), 0), PyArray_DIM(as_array(x), 1)};
-    if (out != Py_None && (!is_out(out, type, dims[0], dims[1]) || !alias_ok(x, out) ||
+    if (out != Py_None && (!is_out(out, type, 2, dims) || !alias_ok(x, out) ||
                            !alias_ok(y, out) || !alias_ok(z, out))) {
         return not_implemented();
     }
@@ -453,7 +472,7 @@ PyObject* scaled_relu_typed(PyObject* const* args) {
         return not_implemented();
     }
     npy_intp dims[2] = {PyArray_DIM(as_array(x), 0), PyArray_DIM(as_array(x), 1)};
-    if (out != Py_None && (!is_out(out, type, dims[0], dims[1]) || !alias_ok(x, out))) {
+    if (out != Py_None && (!is_out(out, type, 2, dims) || !alias_ok(x, out))) {
         return not_implemented();
     }
     PyObject* r = result_array(out, type, 2, dims);
@@ -491,14 +510,14 @@ PyObject* fast_matmul(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* fast_transpose(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != 1) {
+    if (nargs != 2) {
         return not_implemented();
     }
     switch (first_type(args[0])) {
     case NPY_FLOAT:
-        return transpose_typed<float>(args[0]);
+        return transpose_typed<float>(args[0], args[1]);
     case NPY_DOUBLE:
-        return transpose_typed<double>(args[0]);
+        return transpose_typed<double>(args[0], args[1]);
     default:
         return not_implemented();
     }
@@ -506,14 +525,14 @@ PyObject* fast_transpose(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
 
 PyObject* reduce_entry(PyObject* const* args, Py_ssize_t nargs, bool mean) {
     int axis = 0;
-    if (nargs != 2 || !axis_arg(args[1], axis)) {
+    if (nargs != 3 || !axis_arg(args[1], axis)) {
         return not_implemented();
     }
     switch (first_type(args[0])) {
     case NPY_FLOAT:
-        return reduce_typed<float>(args[0], axis, mean);
+        return reduce_typed<float>(args[0], axis, args[2], mean);
     case NPY_DOUBLE:
-        return reduce_typed<double>(args[0], axis, mean);
+        return reduce_typed<double>(args[0], axis, args[2], mean);
     default:
         return not_implemented();
     }
