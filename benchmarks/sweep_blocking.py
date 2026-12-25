@@ -2,21 +2,14 @@
 
 The blocking constants are loop bounds, not unroll factors, so the native
 _set_gemm_blocking hook walks the whole grid in one process; a compile-time
-sweep would mean a rebuild per point. The grid is the gemm-optimization skill's:
-MC {48,72,96,144} x KC {192,256,320} x NC {2048,4080}, 24 points.
+sweep would mean a rebuild per point. The default grid has 24 points:
+MC {48,72,96,144} x KC {192,256,320} x NC {2048,4080}.
 
-Two methodology points specific to a blocking sweep:
-
-1. OMP_NUM_THREADS / OMP_PROC_BIND / OMP_PLACES are set at the top of this file
-   BEFORE peregrine is imported. The OpenMP runtime reads them once at its
-   initialization, so setting them after the first parallel region measures
-   unpinned noise. The defaults pin 6 threads (the physical
-   core count) to cores; override with the flags to measure SMT or fewer threads.
-2. KC repartitions each output element's k accumulation, so results differ
-   bitwise across KC values. Every grid point is therefore verified through
-   assert_matmul_close (the single sanctioned toleranced path), never bitwise;
-   a bitwise reference would read a correct kernel as broken.
-
+1. OMP_NUM_THREADS is set at the top of this file, before peregrine is imported,
+   because the OpenMP runtime reads it once, when it loads. The default is 6
+   threads; export another value to measure another count.
+2. KC changes where each element's sum over k is cut, so results differ bitwise
+   across KC values, and every point is checked through assert_matmul_close.
 3. Each grid point is timed twice, once on a forward walk of the grid and once
    on the reverse walk, and ranked on the median of both runs' samples, so a
    laptop's slow thermal drift over the sweep biases no point.
@@ -33,10 +26,8 @@ import json
 import os
 import time
 
-# bench-protocol rule 8: pin threads in the environment
-# BEFORE the first import that can touch the OpenMP runtime. setdefault so an
-# operator who exported a different OMP_NUM_THREADS to test another thread count
-# is honored rather than overridden.
+# libgomp reads OMP_NUM_THREADS once, when it loads, so this comes before the
+# first import that could load it.
 os.environ.setdefault("OMP_NUM_THREADS", "6")
 
 import numpy as np  # noqa: E402
@@ -44,18 +35,14 @@ import numpy as np  # noqa: E402
 import peregrine as pg  # noqa: E402
 import peregrine._core as _core  # noqa: E402
 
-# The bench harness is the analog for manifest, timing, verification, and the
-# committed-vs-local JSON split; reuse its pieces rather than reimplement them so
-# the sweep and the headline bench measure identically. The verification helper
-# is imported transitively through bench_matmul (which adds tests/ to sys.path).
+# assert_matmul_close comes through bench_matmul, which puts tests/ on sys.path.
 from bench_matmul import (  # noqa: E402
     _machine_manifest,
     assert_matmul_close,
 )
 from bench_suite import _confine_to_physical_cores  # noqa: E402
 
-# The skill's starting grid. The chosen winner is committed into gemm_blis.cpp's
-# current_blocking() default with this grid's measured GFLOP/s in a comment.
+# The chosen winner is the default in src/cpu/gemm_blis.cpp.
 MC_GRID = [48, 72, 96, 144]
 KC_GRID = [192, 256, 320]
 NC_GRID = [2048, 4080]
@@ -103,16 +90,14 @@ def run(dtype: str, sizes: list[int], reps: int, warmup: int, grid: dict) -> dic
             rng = np.random.default_rng(0)
             a = rng.standard_normal((n, n)).astype(dtype)
             b = rng.standard_normal((n, n)).astype(dtype)
-            ref = a @ b
+            ref, got = a @ b, np.empty((n, n), dtype)
             gflop = 2 * n**3 / 1e9
             samples = {p: [] for p in points}
             for walk in (points, points[::-1]):
                 for mc, kc, nc in walk:
                     _core._set_gemm_blocking(mc, kc, nc, f32)
-                    # Toleranced, never bitwise: KC changes the k-chunking and so
-                    # the result bitwise, within the matmul contract.
-                    assert_matmul_close(pg.matmul(a, b), ref, a, b)
-                    samples[(mc, kc, nc)] += _samples(lambda: pg.matmul(a, b), reps, warmup)
+                    assert_matmul_close(pg.matmul(a, b, out=got), ref, a, b)
+                    samples[(mc, kc, nc)] += _samples(lambda: pg.matmul(a, b, out=got), reps, warmup)
             for (mc, kc, nc), t in samples.items():
                 q1, med, q3 = np.percentile(t, [25, 50, 75])
                 case = {
@@ -144,14 +129,13 @@ def run(dtype: str, sizes: list[int], reps: int, warmup: int, grid: dict) -> dic
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    # The skill sweeps blocking at n=512 (Bp/Ap fit the cache budget there) and
-    # cross-checks n=1024; both default in so one run produces the committed grid.
+    # At n=512 the packed blocks fit the caches they are sized for; 1024 is the
+    # cross-check.
     p.add_argument("--sizes", type=int, nargs="+", default=[512, 1024])
     p.add_argument("--dtype", choices=("float32", "float64"), default="float64")
     p.add_argument("--mc", type=int, nargs="+", default=MC_GRID)
     p.add_argument("--kc", type=int, nargs="+", default=KC_GRID)
     p.add_argument("--nc", type=int, nargs="+", default=NC_GRID)
-    # Protocol floors (bench-protocol rule 5): >= 5 warmup, >= 30 measured reps.
     p.add_argument("--reps", type=int, default=30)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--save", type=str, default=None)
@@ -159,8 +143,8 @@ if __name__ == "__main__":
 
     if args.reps < 30 or args.warmup < 5:
         print(
-            f"warning: reps={args.reps} warmup={args.warmup} is below the protocol "
-            "floor (>=30 reps, >=5 warmup); numbers from this run are not quotable"
+            f"warning: reps={args.reps} warmup={args.warmup} is too few for a stable "
+            "median (30 reps after 5 warmups); don't quote numbers from this run"
         )
 
     AFFINITY = _confine_to_physical_cores()
