@@ -1,9 +1,11 @@
 """Apples-to-apples matmul benchmark and the shared measurement core.
 
 Methodology, in order of importance:
-1. Inputs are already-constructed contiguous ndarrays. No list conversion is
-   timed for either side. The legacy harness timed np.dot on Python lists,
-   which billed NumPy 13 to 122 ms of conversion per call at these sizes.
+1. Inputs are already-constructed contiguous ndarrays, and both sides write into
+   an array they are given (out=). The legacy harness timed np.dot on Python
+   lists, which billed NumPy 13 to 122 ms of conversion per call at these sizes,
+   and a new result array per call bills whichever library has to ask the system
+   for its pages.
 2. Thread counts are pinned and recorded. An unpinned comparison measures
    scheduler luck, not kernels.
 3. Median of many reps after warmup, with the spread reported. Means hide
@@ -13,7 +15,7 @@ Methodology, in order of importance:
 
 The second half of this module is the measurement protocol every published
 number comes from (interleaved ABBA sampling, shared batch size, per-sample
-bitwise verification, the CV gate, clock discards, pinned threads, and the run
+bitwise verification, the CV limit, clock discards, pinned threads, and the run
 manifest). benchmarks/bench_suite.py drives it over the cell matrix; the quick
 sequential `run` below stays as a smoke check.
 
@@ -49,10 +51,9 @@ import peregrine as pg
 # later caller writes into os.environ.
 _START_OMP_NUM_THREADS = os.environ.get("OMP_NUM_THREADS")
 
-# The tolerance contract lives in one place, tests/conftest.py. Routing the
-# per-run verification through its helpers keeps every bench on the single
-# sanctioned toleranced path; a bench that carries its own rtol can loosen it
-# until a wrong kernel passes.
+# The error bounds live in one place, tests/conftest.py, and every benchmark
+# checks its results through them: one that carried its own tolerance could
+# loosen it until a wrong kernel passed.
 _TESTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests")
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
@@ -143,9 +144,9 @@ def _redact_threadpools(pools: list) -> list:
 
 
 def _machine_manifest() -> dict:
-    # No manifest, no merge: every results JSON carries the machine identity, the
-    # BLAS the comparison ran against, the power profile (thermal state changes
-    # throughput on a laptop), and a timestamp.
+    # Every results JSON carries the machine's identity, the BLAS the comparison
+    # ran against, the power profile (thermal state changes throughput on a
+    # laptop), and a timestamp.
     gpu, driver = _gpu_manifest()
     info = {
         "platform": platform.platform(),
@@ -159,7 +160,7 @@ def _machine_manifest() -> dict:
         # the gpu/driver fields below record the device that was actually present.
         # A run on a CUDA build with the GPU busy elsewhere should still read
         # cuda_build True.
-        "cuda_build": pg._has_cuda_build(),
+        "cuda_build": pg._core._has_cuda_build(),
         "gpu": gpu,
         "driver": driver,
         "blas": _blas_identity(),
@@ -180,10 +181,8 @@ def _measure_once(fn, reps: int, warmup: int) -> dict:
         fn()
         times.append((time.perf_counter_ns() - t0) / 1e9)
     median = statistics.median(times)
-    # Coefficient of variation, stdev over median, reported as a readout so a
-    # noisy run is visible at the console; _bench's opt-in cv_gate wrapper owns
-    # the rerun-after-cooldown machinery. stdev needs two samples and a
-    # non-zero median.
+    # Coefficient of variation, stdev over median, so a noisy run is visible at
+    # the console. stdev needs two samples and a non-zero median.
     cv = (
         statistics.stdev(times) / median
         if reps >= 2 and median > 0
@@ -199,114 +198,6 @@ def _measure_once(fn, reps: int, warmup: int) -> dict:
     }
 
 
-def _bench(
-    fn,
-    reps: int,
-    warmup: int,
-    *,
-    cv_gate: bool = False,
-    cv_threshold: float = 0.05,
-    max_reruns: int = 2,
-    cooldown_s: float = 30,
-    cooldown_fn=time.sleep,
-) -> dict:
-    # The sequential timing layer the older scripts (bench_fused, bench_gpu,
-    # scaling, sweep_blocking, calibrate) call positionally. The DEFAULT path
-    # (cv_gate False) returns _measure_once unchanged, so they see a stable dict
-    # shape (median_s, p25_s, p75_s, min_s, cv, reps).
-    result = _measure_once(fn, reps, warmup)
-    if not cv_gate:
-        return result
-    # A series whose CV exceeds the threshold is rerun after a cooldown, at
-    # least 30 s between heavy series on this laptop; after a bounded number of
-    # reruns a still-noisy series is recorded rather than dropped. cooldown_fn
-    # is injectable (default time.sleep) so a unit test stubs it to a no-op and
-    # never waits 30 real seconds.
-    reruns = 0
-    while result["cv"] > cv_threshold and reruns < max_reruns:
-        cooldown_fn(cooldown_s)
-        result = _measure_once(fn, reps, warmup)
-        reruns += 1
-    # A high_cv series is still verified: the noise flag documents the
-    # residual instead of hiding it, and the series is never stripped, because
-    # the antivirus-vs-OpenMP barrier noise on this machine makes the CPU sweep
-    # high_cv every run. The gate exists so a noisy median is never silently
-    # published.
-    result["high_cv"] = result["cv"] > cv_threshold
-    result["reruns"] = reruns
-    result["verified"] = True
-    return result
-
-
-def _gpu_series(sizes: list[int], reps: int, warmup: int) -> list[dict]:
-    # The device-resident GPU f32 series. Gated on has_cuda() so a CPU-only build
-    # or a machine without a usable device simply omits it and the CPU bench
-    # above still runs. Timing uses pg._core._cuda_time_matmul, the
-    # cudaEvent-timed warm GEMM: operands are device-resident and the timed
-    # region is the GEMM only (no H2D/D2H), so this measures device work, not a
-    # wall-clock around an async launch. The transfer happens ONCE, outside the
-    # timed region; cold and warm are both event-timed (cold = warmups=0/reps=1
-    # before the clocks warm, warm = the warmups/reps result). verified=true is
-    # published only after assert_matmul_close passes.
-    if not pg.has_cuda():
-        return []
-    series = []
-    for n in sizes:
-        rng = np.random.default_rng(0)
-        a = rng.standard_normal((n, n)).astype(np.float32)
-        b = rng.standard_normal((n, n)).astype(np.float32)
-
-        xa = pg.to_device(a)
-        xb = pg.to_device(b)
-
-        # Verify ONCE before any timing, on the single sanctioned toleranced path:
-        # from_device the device result and compare to the NumPy reference. f32 is
-        # judged against the f64 ground truth assert_matmul_close recomputes,
-        # exactly like the CPU suite -- no inline rtol.
-        got = pg.from_device(pg.matmul(xa, xb))
-        assert_matmul_close(got, a @ b, a, b)
-
-        gflop = 2 * n**3 / 1e9
-        # Cold: a single event-timed call before the clocks warm (low-clock first
-        # launch after idle). Warm: the warmups/reps event-timed mean.
-        # Both numbers come from cudaEvent pairs inside _cuda_time_matmul, never
-        # wall-clock; the timed region is transfer-free.
-        cold_ms = pg._core._cuda_time_matmul(xa, xb, 1, 0)
-        warm_ms = pg._core._cuda_time_matmul(xa, xb, reps, warmup)
-        warm_gflops = gflop / (warm_ms / 1e3)
-        # NumPy CPU f32 at the same n, on the wall-clock path (a CPU GEMM is
-        # synchronous, so perf_counter is the honest timer here). The ratio is
-        # warm device-resident f32 GFLOP/s over NumPy CPU f32 GFLOP/s, an
-        # f32-vs-f32 ratio independent of the CPU series --dtype.
-        numpy_t = _bench(lambda: a @ b, reps, warmup)
-        numpy_gflops = gflop / numpy_t["median_s"]
-        series.append(
-            {
-                "n": n,
-                "gflop": gflop,
-                "cold_ms": cold_ms,
-                "median_ms": warm_ms,
-                "gflops": warm_gflops,
-                "cold_gflops": gflop / (cold_ms / 1e3),
-                "numpy_cpu_f32_gflops": numpy_gflops,
-                "ratio_vs_numpy_cpu_f32": warm_gflops / numpy_gflops,
-                "reps": reps,
-                "warmup": warmup,
-                # True only because assert_matmul_close passed above. The bench
-                # never publishes a verified-false series (no result with verified
-                # false ever reaches a results file).
-                "verified": True,
-            }
-        )
-        print(
-            f"n={n:5d}  gpu  warm {warm_ms:9.3f} ms ({warm_gflops:8.1f} GF/s)"
-            f"  cold {cold_ms:9.3f} ms ({series[-1]['cold_gflops']:8.1f} GF/s)"
-            f"  numpy-cpu-f32 ({numpy_gflops:7.1f} GF/s)"
-            f"  ratio {series[-1]['ratio_vs_numpy_cpu_f32']:.1f}x  (device-resident, transfer excluded)"
-        )
-    return series
-
-
 def run(sizes: list[int], dtype: str, reps: int, warmup: int) -> dict:
     dt = np.dtype(dtype)
     results = {"manifest": _machine_manifest(), "dtype": dtype, "cases": []}
@@ -315,15 +206,15 @@ def run(sizes: list[int], dtype: str, reps: int, warmup: int) -> dict:
         a = rng.standard_normal((n, n)).astype(dt)
         b = rng.standard_normal((n, n)).astype(dt)
 
-        ref = a @ b
-        got = pg.matmul(a, b)
-        # Verify on the single sanctioned toleranced path before any time is
-        # recorded: fast and wrong is just wrong.
+        ref, got = np.empty((n, n), dt), np.empty((n, n), dt)
+        np.matmul(a, b, out=ref)
+        pg.matmul(a, b, out=got)
+        # Before any time is recorded: fast and wrong is just wrong.
         assert_matmul_close(got, ref, a, b)
 
         gflop = 2 * n**3 / 1e9
-        ours = _bench(lambda: pg.matmul(a, b), reps, warmup)
-        numpy_t = _bench(lambda: a @ b, reps, warmup)
+        ours = _measure_once(lambda: pg.matmul(a, b, out=got), reps, warmup)
+        numpy_t = _measure_once(lambda: np.matmul(a, b, out=ref), reps, warmup)
         case = {
             "n": n,
             "gflop": gflop,
@@ -332,14 +223,9 @@ def run(sizes: list[int], dtype: str, reps: int, warmup: int) -> dict:
             "pg_gflops": gflop / ours["median_s"],
             "numpy_gflops": gflop / numpy_t["median_s"],
             "speedup_vs_numpy": numpy_t["median_s"] / ours["median_s"],
-            # The floor (min) ratio sits beside the median ratio because the
-            # median on this machine is dragged by antivirus preemption of an
-            # OpenMP worker at the barrier; the floor is the least-contaminated
-            # estimate.
+            # Other programs can only slow a run down, so the ratio of the
+            # fastest runs sits beside the ratio of the medians.
             "speedup_floor": numpy_t["min_s"] / ours["min_s"],
-            # True because assert_matmul_close passed above before any time was
-            # recorded. report.py's loader requires a stored verified flag on
-            # every case; the bench never writes a verified-false series.
             "verified": True,
         }
         results["cases"].append(case)
@@ -349,13 +235,6 @@ def run(sizes: list[int], dtype: str, reps: int, warmup: int) -> dict:
             f"  speedup {case['speedup_vs_numpy']:.2f}x"
             f"  cv {ours['cv']*100:4.1f}%/{numpy_t['cv']*100:4.1f}%"
         )
-    # The device-resident GPU f32 series runs over the same size grid,
-    # event-timed and transfer-free; omitted cleanly on a CPU-only build or a
-    # machine without a usable device. Reported under its own key so the CPU
-    # cases above are never conflated with device-resident GPU numbers.
-    gpu_cases = _gpu_series(sizes, reps, warmup)
-    if gpu_cases:
-        results["gpu_cases"] = gpu_cases
     return results
 
 
@@ -367,7 +246,7 @@ def run(sizes: list[int], dtype: str, reps: int, warmup: int) -> dict:
 # run_cell can be trusted: same inputs, same batch size K and the same loop
 # code for every contender, interleaved ABBA blocks so drift lands on both
 # sides, every sample's output checked bitwise outside the timed region, a CV
-# gate that reruns and finally closes a cell as noisy instead of averaging it,
+# limit that reruns and finally closes a cell as noisy instead of averaging it,
 # and a CPU clock reading that can discard samples taken off-frequency.
 # ---------------------------------------------------------------------------
 
@@ -712,7 +591,7 @@ def run_cell(
     fresh: Callable[[], dict] | None = None,
     log=print,
 ) -> dict:
-    """A cell through the CV gate: up to max_strikes attempts, then one fresh
+    """A cell under the CV limit: up to max_strikes attempts, then one fresh
     process, then "noisy". Never averages attempts together."""
     refs: dict = {}
     attempts: list = []
@@ -893,6 +772,13 @@ def redact_paths(obj, pattern: re.Pattern | None = None):
     return obj
 
 
+def file_names(argv: list[str]) -> list[str]:
+    """argv with the path given to --out or --save cut to its file name, since the
+    folders above it say how someone's disk is arranged and nothing else."""
+    return [re.split(r"[\\/]", arg)[-1] if before in ("--out", "--save") else arg
+            for before, arg in zip([None, *argv], argv)]
+
+
 def _cpu_brand() -> str:
     try:
         if os.name == "nt":
@@ -965,7 +851,7 @@ def protocol_manifest(*, argv: list[str], series_seed: int | None, clock, extra=
             "harness_tree": _git_state(os.path.dirname(os.path.abspath(__file__))),
             "datetime": datetime.datetime.now().astimezone().isoformat(),
             "series_order_seed": series_seed,
-            "cli": list(argv),
+            "cli": file_names(argv),
             "clock_counter": PdhClock.PATH if clock is not None and clock.available else None,
             "clock_counter_note": "" if clock is None else clock.reason,
         }
