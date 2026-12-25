@@ -14,9 +14,7 @@ of its acceptance rule.
 """
 
 import enum
-import functools
 import importlib
-import inspect
 import itertools
 import math
 import os
@@ -54,7 +52,6 @@ OPS = {
     "fma3": (3, (), False),
     "scaled_relu": (1, ("scale",), False),
 }
-OUT_OPS = ("matmul", "axpby", "fma3", "scaled_relu")
 NATIVE = {op: getattr(pg._core, "_fast_" + op) for op in OPS}
 
 F32 = np.dtype(np.float32).num
@@ -186,10 +183,15 @@ def _result_dtype(arrays):
     return np.dtype(np.float64)
 
 
-def _result_shape(op, arrays):
+def _result_shape(op, arrays, kwargs):
     s = [np.shape(x) for x in arrays]
     if not all(len(t) == 2 for t in s):
         return (1, 1)
+    if op in ("sum", "mean"):
+        axis = kwargs.get("axis")
+        return () if axis is None else (s[0][0] if axis == 1 else s[0][1],)
+    if op == "transpose":
+        return s[0][::-1]
     return (s[0][0], s[1][1]) if op == "matmul" else s[0]
 
 
@@ -197,7 +199,7 @@ def _out(spec, arrays):
     kind = spec["out"]
     if kind in ("absent", "none"):
         return None
-    shape = _result_shape(spec["op"], arrays)
+    shape = _result_shape(spec["op"], arrays, spec["kwargs"])
     dt = _result_dtype(arrays)
     # A filled out, never np.empty: its bytes are compared after the call.
     if kind == "fresh":
@@ -205,7 +207,7 @@ def _out(spec, arrays):
     if kind == "wrong_dtype":
         return np.full(shape, -7.0, np.float32 if dt == np.float64 else np.float64)
     if kind == "wrong_shape":
-        return np.full((shape[0] + 1, shape[1]), -7.0, dt)
+        return np.full((shape[0] + 1, *shape[1:]) if shape else (2,), -7.0, dt)
     if kind == "F":
         return np.asfortranarray(np.full(shape, -7.0, dt))
     if kind == "readonly":
@@ -232,7 +234,7 @@ def _out(spec, arrays):
     a0 = arrays[0]
     if type(a0) is not np.ndarray or a0.ndim != 2 or a0.dtype.hasobject:
         return np.full(shape, -7.0, dt)
-    size = shape[0] * shape[1]
+    size = math.prod(shape)
     buf = np.zeros(max(a0.nbytes, size * dt.itemsize) + dt.itemsize, np.uint8)
     moved = np.frombuffer(buf, a0.dtype, count=a0.size).reshape(a0.shape)
     moved[...] = a0
@@ -286,7 +288,7 @@ def op_spec(draw, op):
         op=op,
         operands=[draw(_operand_spec(s, main, clean)) for s in shapes],
         kwargs=kwargs,
-        out=draw(st.sampled_from(OUT_KINDS)) if op in OUT_OPS else "absent",
+        out=draw(st.sampled_from(OUT_KINDS)),
     )
 
 
@@ -325,11 +327,6 @@ def _python_path(op):
     return run
 
 
-@functools.cache
-def _supports_out(op):
-    return "out" in inspect.signature(getattr(pg, op)).parameters
-
-
 def _snapshot(x):
     if isinstance(x, np.ndarray):
         a = np.asarray(x)
@@ -366,9 +363,9 @@ def _native_args(op, arrays, kwargs, out):
     if op == "matmul":
         return (arrays[0], arrays[1], out)
     if op == "transpose":
-        return (arrays[0],)
+        return (arrays[0], out)
     if op in ("sum", "mean"):
-        return (arrays[0], kwargs.get("axis"))
+        return (arrays[0], kwargs.get("axis"), out)
     if op == "axpby":
         return (arrays[0], arrays[1], kwargs.get("a", 1.0), kwargs.get("b", 1.0), out)
     if op == "fma3":
@@ -410,7 +407,6 @@ def _is_matmul_operand(x, num):
 def _is_out(o, num, shape):
     return (
         type(o) is np.ndarray
-        and o.ndim == 2
         and o.dtype.num == num
         and o.dtype.isnative
         and o.flags.aligned
@@ -455,11 +451,19 @@ def accepts(op, args):
             and not _overlap(out, a)
             and not _overlap(out, b)
         )
-    if op == "transpose":
-        return _is_operand(x, num)
-    if op in ("sum", "mean"):
-        axis = args[1]
-        return _is_operand(x, num) and (axis is None or (type(axis) is int and axis in (0, 1)))
+    if op in ("transpose", "sum", "mean"):
+        out = args[-1]
+        if not _is_operand(x, num):
+            return False
+        if op == "transpose":
+            shape = x.shape[::-1]
+        elif args[1] is None:
+            return out is None
+        elif type(args[1]) is int and args[1] in (0, 1):
+            shape = (x.shape[1 - args[1]],)
+        else:
+            return False
+        return out is None or (_is_out(out, num, shape) and not _overlap(out, x))
     n_arrays = OPS[op][0]
     arrays, scalars, out = args[:n_arrays], args[n_arrays:-1], args[-1]
     if not all(_is_operand(y, num) and y.shape == x.shape for y in arrays):
@@ -477,7 +481,7 @@ def accepts(op, args):
 
 def _check(spec, backend):
     op = spec["op"]
-    pass_out = spec["out"] != "absent" and _supports_out(op)
+    pass_out = spec["out"] != "absent"
     runs = []
     for entry in (NATIVE[op], pg._no_fast_entry):
         arrays, kwargs, out = _build(spec)
@@ -562,7 +566,7 @@ def test_mean_divides_in_float32():
     # Past 2**24 elements float32(count) rounds; NumPy's float32 total / count
     # divides by that rounded count in float32, and so must the fast entry.
     a = np.ones((1, 2**24 + 1), np.float32)
-    fast = NATIVE["mean"](a, None)
+    fast = NATIVE["mean"](a, None, None)
     slow = _python_path("mean")(a)
     assert type(fast) is type(slow) is np.float32
     assert fast.tobytes() == slow.tobytes()
@@ -600,14 +604,14 @@ def test_routing_decision_table():
 
 def _recording(monkeypatch):
     pushed = []
-    real = pg._set_routing_facts
-    monkeypatch.setattr(pg, "_set_routing_facts", lambda *f: pushed.append(f) or real(*f))
+    real = pg._routing._set_routing_facts
+    monkeypatch.setattr(pg._routing, "_set_routing_facts", lambda *f: pushed.append(f) or real(*f))
     return pushed
 
 
 def test_pushes_follow_the_router(tmp_path, monkeypatch):
     monkeypatch.setenv("PEREGRINE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(pg, "_cuda_fallback_warned", False)
+    monkeypatch.setattr(pg._routing, "_cuda_fallback_warned", False)
     _stub_gpu_machine(monkeypatch)
     signature = calibrate._machine_signature()
     payload = synthetic_calibration()
@@ -643,14 +647,14 @@ def test_pushes_follow_the_router(tmp_path, monkeypatch):
     def _failing_staged(*args):
         raise RuntimeError("cudaErrorLaunchFailure at fake.cu:1")
 
-    monkeypatch.setattr(pg, "_gemm_host_native", _failing_staged, raising=False)
+    monkeypatch.setattr(pg._routing, "_gemm_host_native", _failing_staged, raising=False)
     with pytest.warns(RuntimeWarning, match="falling back to cpu"):
-        pg._matmul_gpu_staged(a, a)
+        pg._routing._matmul_gpu_staged(a, a)
     assert pushed[-1] == ("auto", True, False, math.inf)
 
     # and the reset hook clears the native facts
     pg._core._set_routing_facts("cpu", False, False, 0.0)
-    pg._reset_routing_state()
+    pg._routing._reset_routing_state()
     assert NATIVE["matmul"](a, a, None) is NotImplemented
 
 
@@ -750,9 +754,9 @@ def test_calibrated_cuda_build_keeps_small_products_native(monkeypatch):
     # With a device and the measured calibration installed, the native entry
     # takes an 8x8 auto product itself and hands a product past the bound to
     # the policy.
-    monkeypatch.setattr(pg, "_cuda_fallback_warned", False)
+    monkeypatch.setattr(pg._routing, "_cuda_fallback_warned", False)
     _stub_gpu_machine(monkeypatch)
-    pg._install_routing_calibration(real_calibration())
+    pg._routing._install_routing_calibration(real_calibration())
     small = np.ones((8, 8), np.float32)
     large = np.ones((64, 64), np.float32)
     assert NATIVE["matmul"](small, small, None) is not NotImplemented
@@ -797,7 +801,7 @@ def test_device_operands_take_the_device_path():
 def test_build_info():
     info = pg._core._build_info()
     assert set(info) == {"compiler", "flags", "definitions", "cuda", "limited_api", "openmp"}
-    assert info["cuda"] is pg._has_cuda_build()
+    assert info["cuda"] is pg._core._has_cuda_build()
     assert info["compiler"] != "unknown" and info["flags"] != "unknown"
     assert info["limited_api"] == "0x030C0000"
     assert "Py_LIMITED_API=0x030C0000" in info["definitions"]
