@@ -26,7 +26,7 @@ namespace pg::cpu {
 // the block share a register), so the lane-crossing permute stage disappears:
 // one stage on the single shuffle port for f64 (was two) and two for f32 (was
 // three). Named locals throughout: MSVC kept the loop-indexed __m256 arrays of
-// the previous tile on the stack. Median pg.transpose call, 6 threads, before ->
+// the previous tile on the stack. Median time of pg.transpose, 6 threads, before ->
 // after: f32 32x32 480 -> 425 ns, f32 64x64 1417 -> 1106 ns.
 
 namespace {
@@ -273,8 +273,8 @@ void transpose_avx2(const T* a, T* out, int64_t m, int64_t n) {
     // A permutation never consults MXCSR (moves and shuffles ignore FTZ, DAZ,
     // and rounding), so no mxcsr_scope; and a team of one skips the OpenMP
     // runtime, whose if(false) region still costs a call into vcomp. With the
-    // 8 x 8 f32 tile below, median pg.transpose 8x8: f32 334 -> 241 ns, f64 320
-    // -> 243 ns.
+    // 8 x 8 f32 tile below, pg.transpose of 8x8 went from 334 to 241 ns in f32 and
+    // from 320 to 243 ns in f64, by the median.
     if (nt == 1) {
         run_band(stream, fresh, a, out, m, n, int64_t{0}, n);
         return;
