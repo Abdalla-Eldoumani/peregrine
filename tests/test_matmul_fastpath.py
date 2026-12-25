@@ -1,14 +1,10 @@
-"""The matmul fast paths, required for the small-matrix speed target.
+"""The native matmul fast entry, and what falls through to the Python path.
 
-At n=8 the wrapper helpers alone (2x np.asarray, 2x np.ascontiguousarray,
-np.result_type) cost ~1.8 us against a 1.75 us 2x-NumPy budget, so the small
-win is unreachable unless matmul skips normalization when both inputs already
-qualify. A qualifying pair goes to the native fast entry, which computes it
-with none of the wrapper's Python machinery; with fast entries disabled it
-takes the Python pre-branch, which still skips the helpers. These tests pin
-that both paths are actually taken for qualifying inputs, that everything else
-falls through to the full policy chain, and that taking them never weakens the
-contract or copies an input.
+At n=8 the wrapper's helpers alone (asarray, the dtype promotion, the layout
+checks) cost about as much as NumPy's whole call, so a pair the kernels can read
+as it is goes straight to a native entry. These tests pin that the entry is
+taken for such a pair, that everything else goes through the wrapper's checks,
+and that neither path copies an operand it can read.
 """
 
 import tracemalloc
@@ -23,7 +19,7 @@ from conftest import assert_matmul_close
 @pytest.fixture(params=["native", "python"])
 def entry(request, monkeypatch):
     # "native" forces the cpu backend, so routing cannot hand the pair back to
-    # Python; "python" stubs the native entry out, leaving the pre-branch.
+    # Python; "python" stubs the native entry out.
     if request.param == "native":
         monkeypatch.setattr(pg, "_fast_matmul", pg._core._fast_matmul)
         pg.set_backend("cpu")
@@ -41,38 +37,37 @@ def _qualifying(dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_fast_path_skips_helper_chain(monkeypatch, entry, dtype):
-    # Make every normalization helper explode. A qualifying call must still
-    # succeed, which is only possible if the fast path skipped all three. The
-    # native entry also skips the router and the nanobind binding.
+def test_native_entry_skips_the_wrapper(monkeypatch, dtype):
+    # Every helper, the router, and the nanobind binding explode. The call can
+    # only succeed if the native entry computed the product by itself.
     def _boom(*args, **kwargs):
-        raise AssertionError("fast path must skip the helper chain for qualifying inputs")
+        raise AssertionError("the native entry must take a qualifying pair")
 
+    monkeypatch.setattr(pg, "_fast_matmul", pg._core._fast_matmul)
     monkeypatch.setattr(pg, "_prepare", _boom)
-    monkeypatch.setattr(pg, "_normalize", _boom)
+    monkeypatch.setattr(pg, "_matmul_operand", _boom)
     monkeypatch.setattr(np, "result_type", _boom)
-    if entry == "native":
-        monkeypatch.setattr(pg, "_host_backend_for", _boom)
-        monkeypatch.setattr(pg, "_matmul_into", _boom)
+    monkeypatch.setattr(pg._routing, "_host_backend_for", _boom)
+    monkeypatch.setattr(pg._routing, "_matmul_into", _boom)
 
     a, b = _qualifying(dtype)
-    got = pg.matmul(a, b)
+    pg.set_backend("cpu")
+    try:
+        got = pg.matmul(a, b)
+    finally:
+        pg.set_backend("auto")
     assert got.dtype == dtype
     assert got.shape == (8, 8)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_fast_path_result_matches_slow_path(entry, dtype):
-    # The fast path must return exactly what the full chain returns. The kernel
-    # is deterministic and the slow path also lands on a no-copy normalize for
-    # these inputs, so bitwise equality is the correct bar.
+def test_both_entries_give_the_kernel_bits(entry, dtype):
     a, b = _qualifying(dtype)
-    fast = pg.matmul(a, b)
-    ref = a @ b
-    assert_matmul_close(fast, ref, a, b)
-    full = pg._matmul_cpu(pg._normalize(a, a.dtype), pg._normalize(b, b.dtype))
-    assert fast.dtype == full.dtype
-    assert fast.tobytes() == full.tobytes()
+    got = pg.matmul(a, b)
+    assert_matmul_close(got, a @ b, a, b)
+    kernel = pg._routing._matmul_cpu(a, b)
+    assert got.dtype == kernel.dtype
+    assert got.tobytes() == kernel.tobytes()
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -88,7 +83,7 @@ def test_native_entry_takes_f_order_and_transposed_views(monkeypatch, dtype):
     monkeypatch.setattr(pg, "_fast_matmul", pg._core._fast_matmul)
     monkeypatch.setattr(pg, "_prepare", _boom)
     monkeypatch.setattr(pg, "_matmul_operand", _boom)
-    monkeypatch.setattr(pg, "_matmul_into", _boom)
+    monkeypatch.setattr(pg._routing, "_matmul_into", _boom)
     pg.set_backend("cpu")
     try:
         for (x, y), ref in zip(pairs, refs):
@@ -138,16 +133,16 @@ def test_integer_input_falls_through_and_promotes():
 
 def test_rejected_dtype_still_raises_on_fast_path_candidate():
     # float16 is C-contiguous, 2-D, same dtype on both operands: a shape match
-    # for the fast path, but the dtype is rejected. The TypeError must still
-    # fire (the fast path is a pre-branch, not a contract replacement).
+    # for the fast path, but the dtype is rejected, and the TypeError must
+    # still fire.
     a = np.zeros((8, 8), dtype=np.float16)
     with pytest.raises(TypeError, match="unsupported dtype float16"):
         pg.matmul(a, a)
 
 
 def test_list_input_falls_through_to_slow_path():
-    # Python lists are not ndarrays; the fast path's isinstance gate must
-    # decline and _prepare must run.
+    # Python lists are not ndarrays, so the native entry declines them and
+    # _prepare runs.
     a = [[1.0, 2.0], [3.0, 4.0]]
     b = [[1.0, 0.0], [0.0, 1.0]]
     got = pg.matmul(a, b)
