@@ -1,5 +1,6 @@
 #include "cpu/gemm_skinny.hpp"
 
+#include "cpu/gemm_order.hpp"
 #include "cpu/gemm_small.hpp"
 #include "cpu/threads.hpp"
 
@@ -16,7 +17,7 @@ namespace {
 // C rows [i0, i1) when n <= 4 < m and A's columns are unit-stride. Each block
 // solves C^T = B^T A^T, so the vectors run down A's columns in place, into a
 // scratch tile whose rows are C's columns, and copies it back. The tile kernel
-// computes the same chain per element either way round, so the bits do not
+// computes the same chains per element either way round, so the bits do not
 // change. A row-major A stays on the direct path, which broadcasts its rows:
 // gathering its columns cost more (single-call diagnostic, f64 (4096, 4096, 1):
 // 22.9 ms transposed against 8.2 ms direct).
@@ -25,9 +26,10 @@ void transposed_rows(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t
                      int64_t i0, int64_t i1, int64_t k, int64_t n) {
     constexpr int64_t IB = 256;
     alignas(32) T ct[4 * IB];
+    alignas(32) T part[4 * IB];
     for (int64_t i = i0; i < i1; i += IB) {
         const int64_t ib = i1 - i < IB ? i1 - i : IB;
-        gemm_small_ldc<T>(b, cs_b, rs_b, a + i * rs_a, cs_a, rs_a, ct, IB, n, k, ib);
+        gemm_small_ldc<T>(b, cs_b, rs_b, a + i * rs_a, cs_a, rs_a, ct, IB, part, n, k, ib);
         for (int64_t r = 0; r < ib; ++r) {
             for (int64_t j = 0; j < n; ++j) {
                 c[(i + r) * n + j] = ct[j * IB + r];
@@ -88,6 +90,7 @@ struct four<float> {
     static reg bcast(const float* p) { return _mm_broadcast_ss(p); }
     static reg column(const float* q, int64_t ld) { return _mm_setr_ps(q[0], q[ld], q[2 * ld], q[3 * ld]); }
     static reg fmadd(reg x, reg y, reg acc) { return _mm_fmadd_ps(x, y, acc); }
+    static reg add(reg x, reg y) { return _mm_add_ps(x, y); }
     static reg quad(reg acc, const float* q, int64_t ld, const float* x, int64_t xs) {
         const reg t0 = _mm_loadu_ps(q);
         const reg t1 = _mm_loadu_ps(q + ld);
@@ -113,6 +116,7 @@ struct four<double> {
     static reg bcast(const double* p) { return _mm256_broadcast_sd(p); }
     static reg column(const double* q, int64_t ld) { return _mm256_setr_pd(q[0], q[ld], q[2 * ld], q[3 * ld]); }
     static reg fmadd(reg x, reg y, reg acc) { return _mm256_fmadd_pd(x, y, acc); }
+    static reg add(reg x, reg y) { return _mm256_add_pd(x, y); }
     // Rows 0 and 2 share a register's halves, as do rows 1 and 3, so one unpack
     // per step yields a column.
     static reg pair(const double* lo, const double* hi) {
@@ -145,19 +149,24 @@ void matvec(const T* a, int64_t rs_a, const T* x, int64_t xs, T* y, int64_t rows
         const T* r = a + i * rs_a;
         // the next group's address is formed only when it exists
         read_ahead next = i + 8 <= rows ? rows_ahead(r + 4 * rs_a, rs_a, k, 4) : rows_ahead(r, rs_a, k, 0);
-        typename F::reg acc = F::zero();
-        int64_t p = 0;
-        for (; p + 4 <= k; p += 4) {
-            next.step(LINES);
-            acc = F::quad(acc, r + p, rs_a, x + p * xs, xs);
+        typename F::reg sum = F::zero();
+        for (int64_t p = 0; p < k;) {
+            const int64_t end = CHAIN_K < k - p ? p + CHAIN_K : k;
+            typename F::reg acc = F::zero();
+            for (; p + 4 <= end; p += 4) {
+                next.step(LINES);
+                acc = F::quad(acc, r + p, rs_a, x + p * xs, xs);
+            }
+            for (; p < end; ++p) {
+                acc = F::fmadd(F::column(r + p, rs_a), F::bcast(x + p * xs), acc);
+            }
+            sum = F::add(sum, acc);
         }
-        for (; p < k; ++p) {
-            acc = F::fmadd(F::column(r + p, rs_a), F::bcast(x + p * xs), acc);
-        }
-        F::put(y + i, acc);
+        F::put(y + i, sum);
     }
     if (i < rows) {
-        gemm_small_ldc<T>(a + i * rs_a, rs_a, 1, x, xs, 1, y + i, 1, rows - i, k, 1);
+        T part[4];
+        gemm_small_ldc<T>(a + i * rs_a, rs_a, 1, x, xs, 1, y + i, 1, part, rows - i, k, 1);
     }
 }
 
@@ -172,6 +181,7 @@ struct vec<double> {
     static reg load(const double* p) { return _mm256_loadu_pd(p); }
     static reg bcast(const double* p) { return _mm256_broadcast_sd(p); }
     static reg fmadd(reg x, reg y, reg acc) { return _mm256_fmadd_pd(x, y, acc); }
+    static reg add(reg x, reg y) { return _mm256_add_pd(x, y); }
     static reg plus_zero(reg v) { return _mm256_sub_pd(v, _mm256_set1_pd(-0.0)); }
     static void store(double* p, reg v) { _mm256_storeu_pd(p, v); }
     // VMASKMOV touches no memory in masked-off lanes, so the edge of a row never faults.
@@ -190,6 +200,7 @@ struct vec<float> {
     static reg load(const float* p) { return _mm256_loadu_ps(p); }
     static reg bcast(const float* p) { return _mm256_broadcast_ss(p); }
     static reg fmadd(reg x, reg y, reg acc) { return _mm256_fmadd_ps(x, y, acc); }
+    static reg add(reg x, reg y) { return _mm256_add_ps(x, y); }
     static reg plus_zero(reg v) { return _mm256_sub_ps(v, _mm256_set1_ps(-0.0f)); }
     static void store(float* p, reg v) { _mm256_storeu_ps(p, v); }
     static __m256i mask(int64_t live) {
@@ -206,10 +217,12 @@ struct vec<float> {
 constexpr int64_t PANEL_KB = 8;
 
 // M rows of C by two vectors of columns (one 64-byte line of a B row) over kb
-// steps of k, starting from +0.0 on the first block and from C after it.
+// steps of one chain, which starts from +0.0 if they are its first and from wait,
+// laid out like c, if not. The last ones store the first chain to C and add a
+// later one to it.
 template <typename T, int M, bool EDGE>
-void panel_tile(const T* a, int64_t rs_a, int64_t cs_a, const T* bp, int64_t rs_b, T* c, int64_t ldc, int64_t kb,
-                int64_t live, bool first, bool last) {
+void panel_tile(const T* a, int64_t rs_a, int64_t cs_a, const T* bp, int64_t rs_b, T* c, T* wait, int64_t ldc,
+                int64_t kb, int64_t live, bool first, bool last, bool later) {
     using S = vec<T>;
     const __m256i m0 = S::mask(live);
     const __m256i m1 = S::mask(live - S::W);
@@ -218,8 +231,8 @@ void panel_tile(const T* a, int64_t rs_a, int64_t cs_a, const T* bp, int64_t rs_
 #define PG_LOAD(r)                                                                                           \
     if constexpr (r < M) {                                                                                   \
         if (!first) {                                                                                        \
-            c##r##0 = EDGE ? S::load_part(c + r * ldc, m0) : S::load(c + r * ldc);                           \
-            c##r##1 = EDGE ? S::load_part(c + r * ldc + S::W, m1) : S::load(c + r * ldc + S::W);             \
+            c##r##0 = EDGE ? S::load_part(wait + r * ldc, m0) : S::load(wait + r * ldc);                     \
+            c##r##1 = EDGE ? S::load_part(wait + r * ldc + S::W, m1) : S::load(wait + r * ldc + S::W);       \
         }                                                                                                    \
     }
 #define PG_ROW(r)                                                                                            \
@@ -230,16 +243,20 @@ void panel_tile(const T* a, int64_t rs_a, int64_t cs_a, const T* bp, int64_t rs_
     }
 #define PG_STORE(r)                                                                                          \
     if constexpr (r < M) {                                                                                   \
-        if (last) {                                                                                          \
+        T* const to = (last ? c : wait) + r * ldc;                                                           \
+        if (last && later) {                                                                                 \
+            c##r##0 = S::add(EDGE ? S::load_part(to, m0) : S::load(to), c##r##0);                            \
+            c##r##1 = S::add(EDGE ? S::load_part(to + S::W, m1) : S::load(to + S::W), c##r##1);              \
+        } else if (last) {                                                                                   \
             c##r##0 = S::plus_zero(c##r##0);                                                                 \
             c##r##1 = S::plus_zero(c##r##1);                                                                 \
         }                                                                                                    \
         if constexpr (EDGE) {                                                                                \
-            S::store_part(c + r * ldc, m0, c##r##0);                                                         \
-            S::store_part(c + r * ldc + S::W, m1, c##r##1);                                                  \
+            S::store_part(to, m0, c##r##0);                                                                  \
+            S::store_part(to + S::W, m1, c##r##1);                                                           \
         } else {                                                                                             \
-            S::store(c + r * ldc, c##r##0);                                                                  \
-            S::store(c + r * ldc + S::W, c##r##1);                                                           \
+            S::store(to, c##r##0);                                                                           \
+            S::store(to + S::W, c##r##1);                                                                    \
         }                                                                                                    \
     }
     PG_LOAD(0) PG_LOAD(1) PG_LOAD(2) PG_LOAD(3)
@@ -259,62 +276,59 @@ void panel_tile(const T* a, int64_t rs_a, int64_t cs_a, const T* bp, int64_t rs_
 
 // C[0:M, 0:w) for m = M <= 4 over a B with unit-stride rows, k blocks
 // outermost. While the tiles sweep one block, the read-ahead fetches the next
-// block's row segments, a line for each line a tile consumes.
+// block's row segments, a line for each line a tile consumes. A chain waits
+// between its blocks in part, laid out like c, or in c itself if it is the first.
 template <typename T, int M>
-void panel(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, T* c, int64_t ldc, int64_t k,
+void panel(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, T* c, int64_t ldc, T* part, int64_t k,
            int64_t w) {
+    static_assert(CHAIN_K % PANEL_KB == 0, "a block is part of one chain");
     constexpr int64_t NR = 2 * vec<T>::W;
     for (int64_t p0 = 0; p0 < k; p0 += PANEL_KB) {
         const int64_t kb = PANEL_KB < k - p0 ? PANEL_KB : k - p0;
         const int64_t rest = k - p0 - kb;
         const int64_t nk = PANEL_KB < rest ? PANEL_KB : rest;
+        const bool first = p0 % CHAIN_K == 0;
+        const bool last = rest == 0 || (p0 + kb) % CHAIN_K == 0;
+        const bool later = p0 >= CHAIN_K;
+        T* const wait = later ? part : c;
         const T* ap = a + p0 * cs_a;
         const T* bp = b + p0 * rs_b;
         read_ahead next = rows_ahead(nk > 0 ? bp + kb * rs_b : bp, rs_b, w, nk);
         int64_t j = 0;
         for (; j + NR <= w; j += NR) {
-            panel_tile<T, M, false>(ap, rs_a, cs_a, bp + j, rs_b, c + j, ldc, kb, NR, p0 == 0, rest == 0);
+            panel_tile<T, M, false>(ap, rs_a, cs_a, bp + j, rs_b, c + j, wait + j, ldc, kb, NR, first, last, later);
             next.step(nk);
         }
         if (j < w) {
-            panel_tile<T, M, true>(ap, rs_a, cs_a, bp + j, rs_b, c + j, ldc, kb, w - j, p0 == 0, rest == 0);
+            panel_tile<T, M, true>(ap, rs_a, cs_a, bp + j, rs_b, c + j, wait + j, ldc, kb, w - j, first, last, later);
         }
     }
 }
 
 template <typename T>
-void panel_rows(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, T* c, int64_t ldc, int64_t m,
-                int64_t k, int64_t w) {
+void panel_rows(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, T* c, int64_t ldc, T* part,
+                int64_t m, int64_t k, int64_t w) {
     switch (m) {
     case 1:
-        panel<T, 1>(a, rs_a, cs_a, b, rs_b, c, ldc, k, w);
+        panel<T, 1>(a, rs_a, cs_a, b, rs_b, c, ldc, part, k, w);
         break;
     case 2:
-        panel<T, 2>(a, rs_a, cs_a, b, rs_b, c, ldc, k, w);
+        panel<T, 2>(a, rs_a, cs_a, b, rs_b, c, ldc, part, k, w);
         break;
     case 3:
-        panel<T, 3>(a, rs_a, cs_a, b, rs_b, c, ldc, k, w);
+        panel<T, 3>(a, rs_a, cs_a, b, rs_b, c, ldc, part, k, w);
         break;
     default:
-        panel<T, 4>(a, rs_a, cs_a, b, rs_b, c, ldc, k, w);
+        panel<T, 4>(a, rs_a, cs_a, b, rs_b, c, ldc, part, k, w);
         break;
     }
 }
-
-// The long operand's size from which the streaming kernels run. Below it the
-// operand stays in the 12 MiB L3 from call to call, and gemm_small's wider
-// tiles and deeper k blocks win. Single-process sweeps, six threads, old ->
-// streaming medians: A x at 4 MiB float64 83 -> 98 us, at 8 MiB float64 396 ->
-// 319-352 and float32 132-177 -> 112-124, at 16 MiB float32 398 -> 259-295;
-// (4, k, n) at 8 MiB float64 106 -> 149, at 12 MiB float64 209-235 -> 214-250
-// and float32 220-391 -> 240, at 16 MiB float64 420-431 -> 285-297.
-constexpr double STREAM_BYTES = 12.0 * 1024 * 1024;
 
 // Thread t of team computes its share of whole slabs of the long dimension.
 // stream picks the streaming kernels for an A x or a short A times a long B.
 template <typename T>
 void slab(int64_t t, int64_t team, bool transposed, bool by_rows, bool stream, const T* a, int64_t rs_a,
-          int64_t cs_a, const T* b, int64_t rs_b, int64_t cs_b, T* c, int64_t m, int64_t k, int64_t n) {
+          int64_t cs_a, const T* b, int64_t rs_b, int64_t cs_b, T* c, T* part, int64_t m, int64_t k, int64_t n) {
     const int64_t len = by_rows ? m : n;
     const int64_t slabs = (len + SKINNY_SLAB - 1) / SKINNY_SLAB;
     const int64_t lo = slabs * t / team * SKINNY_SLAB;
@@ -328,11 +342,13 @@ void slab(int64_t t, int64_t team, bool transposed, bool by_rows, bool stream, c
     } else if (stream && by_rows && n == 1 && cs_a == 1) {
         matvec<T>(a + lo * rs_a, rs_a, b, rs_b, c + lo, hi - lo, k);
     } else if (stream && !by_rows && m <= 4 && cs_b == 1) {
-        panel_rows<T>(a, rs_a, cs_a, b + lo, rs_b, c + lo, n, m, k, hi - lo);
+        panel_rows<T>(a, rs_a, cs_a, b + lo, rs_b, c + lo, n, part ? part + lo : nullptr, m, k, hi - lo);
     } else if (by_rows) {
-        gemm_small_ldc<T>(a + lo * rs_a, rs_a, cs_a, b, rs_b, cs_b, c + lo * n, n, hi - lo, k, n);
+        gemm_small_ldc<T>(a + lo * rs_a, rs_a, cs_a, b, rs_b, cs_b, c + lo * n, n, part ? part + lo * n : nullptr,
+                          hi - lo, k, n);
     } else {
-        gemm_small_ldc<T>(a, rs_a, cs_a, b + lo * cs_b, rs_b, cs_b, c + lo, n, m, k, hi - lo);
+        gemm_small_ldc<T>(a, rs_a, cs_a, b + lo * cs_b, rs_b, cs_b, c + lo, n, part ? part + lo : nullptr, m, k,
+                          hi - lo);
     }
 }
 
@@ -340,17 +356,19 @@ void slab(int64_t t, int64_t team, bool transposed, bool by_rows, bool stream, c
 
 template <typename T>
 void gemm_skinny(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_b, int64_t cs_b, T* c, int64_t m,
-                 int64_t k, int64_t n) {
+                 int64_t k, int64_t n, bool stream) {
     if (m <= 0 || n <= 0) {
         return;
     }
     const bool transposed = n <= 4 && m > 4 && rs_a == 1;
     const bool by_rows = m >= n;
     const int64_t len = by_rows ? m : n;
-    const double wide = static_cast<double>(by_rows ? m : n) * static_cast<double>(k) * sizeof(T);
-    const bool stream = k > 0 && wide >= STREAM_BYTES;
     const int nt = team_size(static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k + 1),
                              SKINNY_SERIAL_BELOW, SKINNY_PER_THREAD, (len + SKINNY_SLAB - 1) / SKINNY_SLAB);
+    // Where the chains that a k block cuts wait for the next one. Allocated out
+    // here because a throw may not leave a parallel region, and by hand because
+    // this file, built for AVX2, uses no inline library code.
+    T* const part = k > CHAIN_K ? new T[static_cast<size_t>(m) * static_cast<size_t>(n)] : nullptr;
     const unsigned csr = mxcsr();
 #if defined(_OPENMP)
 #pragma omp parallel num_threads(nt) if(nt > 1)
@@ -359,14 +377,15 @@ void gemm_skinny(const T* a, int64_t rs_a, int64_t cs_a, const T* b, int64_t rs_
         const mxcsr_scope fp(csr);
 #if defined(_OPENMP)
         slab<T>(omp_get_thread_num(), omp_get_num_threads(), transposed, by_rows, stream, a, rs_a, cs_a, b, rs_b,
-                cs_b, c, m, k, n);
+                cs_b, c, part, m, k, n);
 #else
-        slab<T>(0, 1, transposed, by_rows, stream, a, rs_a, cs_a, b, rs_b, cs_b, c, m, k, n);
+        slab<T>(0, 1, transposed, by_rows, stream, a, rs_a, cs_a, b, rs_b, cs_b, c, part, m, k, n);
 #endif
     }
+    delete[] part;
 }
 
-template void gemm_skinny<float>(const float*, int64_t, int64_t, const float*, int64_t, int64_t, float*, int64_t, int64_t, int64_t);
-template void gemm_skinny<double>(const double*, int64_t, int64_t, const double*, int64_t, int64_t, double*, int64_t, int64_t, int64_t);
+template void gemm_skinny<float>(const float*, int64_t, int64_t, const float*, int64_t, int64_t, float*, int64_t, int64_t, int64_t, bool);
+template void gemm_skinny<double>(const double*, int64_t, int64_t, const double*, int64_t, int64_t, double*, int64_t, int64_t, int64_t, bool);
 
 } // namespace pg::cpu
