@@ -27,9 +27,9 @@ inline void matmul(const T* a, const T* b, T* c, int64_t m, int64_t k, int64_t n
 }
 
 // The host matmul paths. The choice is a pure function of the shape and the
-// CPU features, never of the layout or the thread count, because each path
-// rounds differently and a layout- or thread-dependent choice would change the
-// bits.
+// CPU features, never of the layout or the thread count. The three AVX2 paths
+// add in the same order and give the same bits (cpu/gemm_order.hpp); naive adds
+// in that order too, but rounds each product first.
 enum class gemm_path { naive, small, skinny, packed };
 gemm_path choose_gemm_path(int64_t m, int64_t k, int64_t n, bool avx2_fma) noexcept;
 
