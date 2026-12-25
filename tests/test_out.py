@@ -1,13 +1,13 @@
-"""out= on matmul, axpby, fma3, and scaled_relu, plus host result provenance and
-Python scalar narrowing on the fused ops.
+"""out= on every op, plus host result provenance and Python scalar narrowing on
+the fused ops.
 
 The kernel writes straight into out, so out must already be exactly the array a
 fresh result would be: an exact numpy.ndarray of the result dtype (byte order
-included), the result shape, C-contiguous, aligned, and writeable. A matmul out
-may not overlap either operand; a fused out may be exactly one of the inputs
-(an in-place update) but may not overlap them any other way. Every message is
-pinned verbatim, and every out= result is pinned bitwise against the fresh
-result of the same call.
+included), the result shape, C-contiguous, aligned, and writeable. An out of
+matmul, transpose, sum, or mean may not overlap an operand; a fused out may be
+exactly one of the inputs (an in-place update) but may not overlap them any other
+way. Every message is pinned verbatim, and every out= result is pinned bitwise
+against the fresh result of the same call.
 """
 
 import fractions
@@ -17,20 +17,19 @@ import pytest
 from numpy.lib.stride_tricks import as_strided
 
 import peregrine as pg
-from conftest import assert_fused_close, assert_matmul_close, requires_cuda
+from conftest import assert_matmul_close, requires_cuda
 
 LEGACY_KILLER_SIZES = [1, 3, 7, 50, 250, 333, 750]
 DTYPES = [np.float32, np.float64]
 DTYPE_IDS = ["f32", "f64"]
-OPS = ["matmul", "axpby", "fma3", "scaled_relu"]
+OPS = ["matmul", "transpose", "axpby", "fma3", "scaled_relu"]
 FUSED = ["axpby", "fma3", "scaled_relu"]
+REDUCTIONS = ["sum", "mean"]
 N_INPUTS = {"matmul": 2, "axpby": 2, "fma3": 3, "scaled_relu": 1}
 
 
 def _rand(shape, dtype, seed):
-    # strictly positive so the fused oracles never cancel (see test_fused.py)
-    rng = np.random.default_rng(seed)
-    return (rng.standard_normal(shape) ** 2 + 0.5).astype(dtype)
+    return np.random.default_rng(seed).standard_normal(shape).astype(dtype)
 
 
 def _inputs(op, shape, dtype):
@@ -38,12 +37,16 @@ def _inputs(op, shape, dtype):
     if op == "matmul":
         m, n = shape
         return [_rand((m, m), dtype, 0), _rand((m, n), dtype, 1)]
+    if op == "transpose":
+        return [_rand(shape[::-1], dtype, 0)]
     return [_rand(shape, dtype, i) for i in range(N_INPUTS[op])]
 
 
 def _call(op, arrs, **kw):
     if op == "matmul":
         return pg.matmul(arrs[0], arrs[1], **kw)
+    if op == "transpose":
+        return pg.transpose(arrs[0], **kw)
     if op == "axpby":
         return pg.axpby(arrs[0], arrs[1], a=2.0, b=-0.5, **kw)
     if op == "fma3":
@@ -206,6 +209,69 @@ def test_operand_errors_come_before_out_errors():
         pg.axpby(np.zeros((2, 2)), np.zeros((2, 3)), out=bad)
     with pytest.raises(TypeError, match="unsupported dtype bool"):
         pg.scaled_relu(np.zeros((2, 2), bool), out=bad)
+    with pytest.raises(ValueError, match="2-dimensional"):
+        pg.transpose(np.zeros(3), out=bad)
+    with pytest.raises(ValueError, match="axis 2 is out of bounds"):
+        pg.sum(np.zeros((2, 2)), axis=2, out=bad)
+
+
+# --- sum and mean: out has the result's shape, () for axis=None -----------------
+
+
+@pytest.mark.parametrize("op", REDUCTIONS)
+@pytest.mark.parametrize("axis", [None, 0, 1])
+@pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
+def test_reduction_out(op, axis, dtype):
+    reduce = getattr(pg, op)
+    for shape in [(1, 1), (3, 4), (250, 333), (1000, 1000)]:
+        a = _rand(shape, dtype, 0)
+        fresh = reduce(a, axis=axis)
+        out = np.full(np.shape(fresh), np.nan, dtype)
+        assert reduce(a, axis=axis, out=out) is out
+        assert out.tobytes() == fresh.tobytes()
+
+
+@pytest.mark.parametrize("op", REDUCTIONS)
+def test_reduction_out_is_checked(op):
+    a = _rand((3, 4), np.float64, 0)
+    reduce = getattr(pg, op)
+    for axis, shape in [(None, ()), (0, (4,)), (1, (3,))]:
+        def refuse(exc, detail, out):
+            with pytest.raises(exc) as info:
+                reduce(a, axis=axis, out=out)
+            assert str(info.value) == f"{op}: out must be " + detail
+
+        want = f"a writeable C-contiguous array of shape {shape}, got "
+        refuse(TypeError, "a numpy.ndarray of dtype float64, got float32", np.zeros(shape, np.float32))
+        refuse(TypeError, "a numpy.ndarray of dtype float64, got list", [0.0] * 4)
+        refuse(ValueError, want + "shape (5,)", np.zeros(5))
+        frozen = np.zeros(shape)
+        frozen.flags.writeable = False
+        refuse(ValueError, want + "a read-only array", frozen)
+    for axis, out in [(0, a[1]), (1, a.reshape(-1)[2:5])]:
+        with pytest.raises(ValueError) as info:
+            reduce(a, axis=axis, out=out)
+        assert str(info.value) == f"{op}: out must not overlap an input"
+
+
+def test_mean_of_nothing_lands_in_out():
+    out = np.zeros(4)
+    with pytest.warns(RuntimeWarning, match="Mean of empty slice"):
+        assert pg.mean(np.zeros((0, 4)), axis=0, out=out) is out
+    assert np.isnan(out).all()
+
+
+# --- transpose: out must not overlap the input -----------------------------------
+
+
+def test_transpose_out_overlap():
+    buf = _rand((8, 4), np.float64, 2)
+    msg = "transpose: out must not overlap an input"
+    square = buf[:4]
+    _raises(ValueError, msg, "transpose", [square], out=square)
+    _raises(ValueError, msg, "transpose", [square], out=buf[3:7])
+    expect = pg.transpose(square)
+    assert pg.transpose(square, out=buf[4:]).tobytes() == expect.tobytes()
 
 
 # --- matmul: out must not overlap either operand ------------------------------
@@ -335,11 +401,11 @@ gpu = pytest.mark.skipif(not _cuda_ok, reason=_cuda_reason)
 
 
 @gpu
-@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("op", ["matmul"] + FUSED)
 def test_device_operands_with_out_are_mixed_residency(op):
     arrs = [pg.to_device(a) for a in _inputs(op, (4, 4), np.float32)]
     if op == "matmul":
-        msg = pg._MIXED_RESIDENCY_MSG
+        msg = "matmul: one input is on cuda and one on cpu, call to_device or from_device first"
     else:
         msg = f"{op}: inputs must all be on the same device, call to_device or from_device first"
     _raises(TypeError, msg, op, arrs, out=np.empty((4, 4), np.float32))
@@ -349,7 +415,7 @@ def test_device_operands_with_out_are_mixed_residency(op):
 def test_matmul_out_on_a_gpu_route(monkeypatch):
     # a forced cuda backend stages a host float32 pair to the device; the staged
     # product lands in out, bit for bit the product staged without out
-    monkeypatch.setattr(pg, "_backend", "cuda")
+    monkeypatch.setattr(pg._routing, "_backend", "cuda")
     a = _rand((64, 48), np.float32, 0)
     b = _rand((48, 80), np.float32, 1)
     out = np.full((64, 80), np.nan, np.float32)
@@ -367,7 +433,7 @@ def _owned(r):
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
 def test_host_results_are_numpy_owned(monkeypatch, dtype):
-    monkeypatch.setattr(pg, "_backend", "cpu")
+    monkeypatch.setattr(pg._routing, "_backend", "cpu")
     a = _rand((5, 7), dtype, 0)
     b = _rand((7, 3), dtype, 1)
     results = [
@@ -413,8 +479,7 @@ def test_axpby_scalars_narrow_to_float32(s):
     # computation used float32(s), never s in double precision
     assert got.tobytes() == pg.axpby(x, y, a=float(s32), b=float(s32)).tobytes()
     with np.errstate(over="ignore", invalid="ignore"):
-        ref = s32 * x + s32 * y
-    assert_fused_close(got, ref)
+        np.testing.assert_array_equal(got, s32 * x + s32 * y)
 
 
 @pytest.mark.parametrize("s", _SCALARS, ids=_SCALAR_IDS)
@@ -425,8 +490,7 @@ def test_scaled_relu_scale_narrows_to_float32(s):
     s32 = _as_f32(s)
     assert got.tobytes() == pg.scaled_relu(x, scale=float(s32)).tobytes()
     with np.errstate(over="ignore", invalid="ignore"):
-        ref = np.maximum(s32 * x, 0)
-    assert_fused_close(got, ref)
+        np.testing.assert_array_equal(got, np.maximum(s32 * x, 0))
 
 
 def test_scalar_too_large_for_float_raises():
