@@ -1,6 +1,7 @@
 #include "cpu/gemm_blis.hpp"
 
 #include "cpu/aligned_alloc.hpp"
+#include "cpu/gemm_order.hpp"
 #include "cpu/microkernel.hpp"
 #include "cpu/pack.hpp"
 #include "cpu/threads.hpp"
@@ -40,8 +41,8 @@ namespace {
 // in one atomic store/load and no reader ever sees a torn (mc-new, nc-old) pair.
 // On a 24-byte struct this is not lock-free, but it is correct and off any hot
 // path (the kernel loads it once per call, never per tile).
-std::atomic<blocking> g_blocking_f64{blocking{48, 256, 2048}};
-std::atomic<blocking> g_blocking_f32{blocking{48, 256, 4080}};
+std::atomic<blocking> g_blocking_f64{blocking{48, CHAIN_K, 2048}};
+std::atomic<blocking> g_blocking_f32{blocking{48, CHAIN_K, 4080}};
 
 } // namespace
 
