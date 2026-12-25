@@ -3,8 +3,18 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      all:
+        patterns: ["*"]
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      all:
+        patterns: ["*"]
+    # Ranges on purpose: raising the lower end would only shut out older installs.
+    ignore:
+      - dependency-name: numpy
+      - dependency-name: platformdirs
