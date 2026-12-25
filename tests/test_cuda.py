@@ -1,21 +1,6 @@
-"""CUDA suite skeleton. The whole file skips cleanly with a stated reason on a
-CPU-only build or a machine without a usable device, so it stays green on the
-WSL/GCC clone and on the default CPU-only Windows build, and only exercises the
-device paths on the PG_ENABLE_CUDA=ON build (GPU tests skip cleanly, never fail
-for absent hardware).
-
-requires_cuda() (conftest) is the one gate: build flag plus a usable-device
-probe, deferring to the public pg.has_cuda(); the gate means built AND device
-present.
-
-The -k area names are context, gemm, tolerance, roundtrip, residency, transfer,
-routing, pinned, dlpack, staged, preflight, fallback, async_fault, teardown, and
-has_cuda. Sanitizer runs deselect async_fault, which faults the device on
-purpose.
-
-Correctness tests route every CPU-vs-GPU comparison through
-assert_matmul_close (conftest), never an inline tolerance, exactly like the CPU
-suite; f32 GPU compares against the f64 ground truth the same way.
+"""The CUDA paths. All but the runtime probe skip, with the reason, without a CUDA
+build and a usable device. Sanitizer runs deselect async_fault, which faults the
+device on purpose.
 """
 
 import ctypes
