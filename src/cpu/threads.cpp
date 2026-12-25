@@ -17,9 +17,20 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 namespace pg::cpu {
 namespace {
+
+#if !defined(_WIN32)
+// OpenMP's workers do not survive fork(), and with libgomp a team started in the
+// child waits for them forever, so a forked child runs every call on one thread.
+std::atomic<bool> g_forked{false};
+[[maybe_unused]] const int g_atfork =
+    pthread_atfork(nullptr, nullptr, [] { g_forked.store(true, std::memory_order_relaxed); });
+#endif
 
 // 0 means not set: get_num_threads falls back to the resolved value.
 std::atomic<int> g_setting{0};
@@ -80,6 +91,11 @@ int get_num_threads() noexcept {
 }
 
 int call_threads() noexcept {
+#if !defined(_WIN32)
+    if (g_forked.load(std::memory_order_relaxed)) {
+        return 1;
+    }
+#endif
 #if defined(_OPENMP)
     const int setting = get_num_threads();
     const int limit = omp_get_max_threads();
