@@ -3,13 +3,13 @@ requires = ["scikit-build-core==1.1.1", "nanobind==3.1.0", "numpy>=2.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "peregrine"
-version = "3.1.0"
-description = "Heterogeneous linear algebra for Python: packed AVX2 CPU kernels and a CUDA backend behind one zero-copy, NumPy-compatible API"
+name = "peregrine-linalg"
+version = "3.2.0"
+description = "Matrix products for NumPy arrays with the same bits on any number of threads: AVX2 kernels in C++, optional CUDA"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Abdalla ElDoumani" }]
+authors = [{ name = "Abdalla Eldoumani" }]
 keywords = [
     "linear-algebra",
     "matrix-multiplication",
@@ -60,7 +60,7 @@ wheel.py-api = "cp312"
 wheel.license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 # The sdist walks the working tree, so untracked local folders would ride along
 # unless excluded; the release checks also hold it to tracked files only.
-sdist.exclude = ["paper/", "build/", "wheelhouse/", "benchmarks/results/local/"]
+sdist.exclude = ["build/", "wheelhouse/", "benchmarks/results/local/"]
 
 [tool.scikit-build.cmake.define]
 PG_ENABLE_CUDA = { env = "PG_ENABLE_CUDA", default = "OFF" }
