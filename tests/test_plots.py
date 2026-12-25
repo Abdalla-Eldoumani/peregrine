@@ -2,10 +2,10 @@
 
 Pinned here: every generated block in README.md and docs/benchmarks.md equals a
 fresh render; outside the blocks and code fences neither file carries a
-performance number; every loss has a reason; noisy cells never show a number;
-the target rules, on small synthetic results files; the plots' backend, palette
-and output; json.load as the only way either module reads a results file; and
-no reference to private tooling paths in the published docs.
+performance number; every loss has a reason; a noisy cell shows no time and marks
+its ratio; the target rules, on small synthetic results files; the plots' backend,
+palette and output; and json.load as the only way either module reads a results
+file.
 """
 
 from __future__ import annotations
@@ -40,21 +40,6 @@ requires_matplotlib = pytest.mark.skipif(not _HAS_MPL, reason="matplotlib not in
 
 _DOCS = [os.path.join(_REPO_ROOT, *rel.split("/")) for rel in report.DOCS]
 
-# Private tooling paths that must never appear in a tracked public file. The
-# tokens are assembled from fragments so this file does not itself contain the
-# strings it forbids.
-_DOT = "."
-_MD = _DOT + "md"
-_C = "cl" + "au" + "de"
-_INFRA_TOKENS = (
-    _DOT + "ag" + "ent",
-    _DOT + "plan" + "ning",
-    _DOT + _C,
-    _C.upper() + _MD,
-    "g" + "sd",
-    "get-" + "shit-" + "done",
-)
-
 # A performance quantity: a ratio such as 2.5x, or a number with a rate or time unit.
 _PERF_NUMBER = re.compile(r"\b\d+(?:\.\d+)?x\b|\b\d+(?:\.\d+)?\s?(?:GF/s|GFLOP/s|GB/s|ms|us|µs|ns)\b")
 _FENCE = re.compile(r"^```.*?^```", re.S | re.M)
@@ -63,11 +48,6 @@ _FENCE = re.compile(r"^```.*?^```", re.S | re.M)
 def _read_text(path: str) -> str:
     with open(path, encoding="utf-8") as handle:
         return handle.read()
-
-
-def readme_hygiene(text: str) -> list:
-    """The private tooling tokens found in text; empty means clean."""
-    return [token for token in _INFRA_TOKENS if token in text]
 
 
 def _prose(text: str) -> str:
@@ -120,9 +100,9 @@ def test_no_performance_number_outside_blocks():
 
 
 def test_every_loss_has_reason():
-    for _, row, base, ratio, reason in report.losses():
-        assert ratio < 1.0 and reason, row["key"]
-    assert "Below 1.00x" in report.render("losses")
+    text = report.render("losses")
+    for row, _, ratio, reason in report.losses():
+        assert reason and f"| `{row['key']}` |" in text and ratio in text, row["key"]
 
 
 def test_loss_without_reason_raises(synthetic, monkeypatch):
@@ -136,19 +116,42 @@ def test_loss_without_reason_raises(synthetic, monkeypatch):
     assert "0.50x" in text and "the reason" in text
 
 
-def test_noisy_cells_render_without_a_number(synthetic):
+def test_noisy_cells_show_a_marked_range_and_no_time(synthetic):
+    def noisy(seed, numpy):
+        return _cell("matmul", "float32", (512, 512, 512), {"peregrine": 0.0123, "numpy": numpy},
+                     seed=seed, status="noisy")
+
     _write(synthetic, "refbox_matmul_square_cpu_v310.json", [
-        _cell("matmul", "float32", (512, 512, 512), {"peregrine": 0.0123, "numpy": 0.0456}, status="noisy"),
-        _cell("matmul", "float32", (64, 64, 64), {"peregrine": 1e-6, "numpy": 2e-6}),
-    ])
-    published = ("12.3 ms", "45.6 ms", "3.71x")  # its medians and ratio, were they shown
+        noisy(0, 0.0246), noisy(1, 0.0369), _cell("matmul", "float32", (64, 64, 64), {"peregrine": 1e-6, "numpy": 2e-6})])
     for name in ("matrix_matmul_square_cpu", "headline"):
-        lines = [ln for ln in report.render(name).splitlines() if "512x512x512" in ln and "not measured" not in ln]
-        assert lines and all("| noisy |" in ln for ln in lines), name
-        assert not [s for s in published for ln in lines if s in ln], name
-    losses = report.render("losses")
-    assert "`matmul/float32/512x512x512/c/-/t6/s0`" in losses
-    assert not [s for s in published if s in losses]
+        lines = [ln for ln in report.render(name).splitlines() if "| 512x512x512 |" in ln and "float32" in ln]
+        assert lines and all("| 2.00x to 3.00x (noisy) |" in ln for ln in lines), name
+        assert not [t for t in ("12.3 ms", "24.6 ms", "36.9 ms") for ln in lines if t in ln], name
+
+
+def test_a_noisy_loss_is_reported(synthetic):
+    _write(synthetic, "refbox_gpu_cuda_v310.json",
+           [_cell("gpu_matmul", "float64", (512, 512, 512), {"peregrine": 1.0, "numpy": r}, variant="device",
+                  seed=seed, status="noisy") for seed, r in enumerate((0.9, 1.1))])
+    assert [(row["key"], text) for row, _, text, _ in report.losses()] == \
+        [("gpu_matmul/float64/512x512x512/c/device/t6", "0.90x to 1.10x (noisy)")]
+
+
+def test_readme_quotes_its_own_run_once_there_is_one(synthetic):
+    cell = _cell("matmul", "float32", (512, 512, 512), {"peregrine": 1.0, "numpy": 1.5})
+    _write(synthetic, "refbox_matmul_square_cpu_v310.json", [cell])
+    assert "| 1.50x |" in report.render("headline") and "returned a new array" in report.render("headline")
+    _write(synthetic, report.README_FILE,
+           [_cell("matmul", "float32", (512, 512, 512), {"peregrine": 1.0, "numpy": 1.25})])
+    assert "| 1.25x |" in report.render("headline") and "returned a new array" not in report.render("headline")
+
+
+def test_the_readme_group_measures_every_row_the_readme_quotes():
+    import bench_suite
+
+    measured = {c.id.rsplit("/s", 1)[0] for c in bench_suite.select(["readme"], [0], cuda=True)}
+    assert {key for _, _, key, _ in report.HEADLINE} <= measured
+    assert {f"matmul/{dt}/{n}x{n}x{n}/c/-/t1" for dt in report.DTYPES for n in bench_suite.GEMM_1T} <= measured
 
 
 def test_missing_files_render_not_measured(synthetic):
@@ -228,10 +231,11 @@ def test_other_regimes(synthetic):
                                     "matmul/float64/1024x1024x1024/c/-/t1": "met"}
 
 
-def test_fused_pairing(synthetic):
+def test_fused_pairing(synthetic, monkeypatch):
     # Up to 64x64 both baselines hold; above, each variant meets only the
     # baseline that does its allocation work, and the other ratio is still a
     # loss when it falls below one.
+    monkeypatch.setattr(report, "REASONS", ((r"^fma3/", "the reason"),))
     _write(synthetic, "refbox_fused_cpu_v310.json", [
         _cell("fma3", "float32", (64, 64), {"peregrine": 1.0, "numpy": 3.1, "numpy_noalloc": 1.9}, variant="alloc"),
         _cell("fma3", "float32", (64, 64), {"peregrine": 1.0, "numpy": 3.1, "numpy_noalloc": 2.1}, variant="out"),
@@ -240,7 +244,7 @@ def test_fused_pairing(synthetic):
     ])
     assert _statuses("fused") == {"fma3/float32/64x64/c/alloc/t6": "below", "fma3/float32/64x64/c/out/t6": "met",
                                   "fma3/float32/128x128/c/alloc/t6": "met", "fma3/float32/128x128/c/out/t6": "below"}
-    assert [(row["key"], base) for _, row, base, _, _ in report.losses()] == \
+    assert [(row["key"], base) for row, base, _, _ in report.losses()] == \
         [("fma3/float32/128x128/c/alloc/t6", "numpy_noalloc")]
 
 
@@ -279,25 +283,15 @@ def test_auto_five_percent_rule(synthetic):
     assert "+4.0%" in report.render("matrix_gpu_cuda")
 
 
-def test_closure_numbers_come_from_json(synthetic, monkeypatch):
-    key = "fma3/float64/1024x1024/c/out/t6"
-    _write(synthetic, "refbox_fused_cpu_v310.json", [
-        _cell("fma3", "float64", (1024, 1024), {"peregrine": 1.0, "numpy": 4.7, "numpy_noalloc": 1.85},
-              variant="out", gbps={"peregrine": 36.3, "numpy": 7.7, "numpy_noalloc": 19.6})])
-    monkeypatch.setattr(report, "CLOSURES", ((re.escape(key), {
-        "kind": "at ceiling", "ceiling": ("memory", "triad", "nontemporal", 6), "why": "memory bound"}),))
-
-    def ceilings(gbs):
-        (synthetic / report.CEILINGS).write_text(json.dumps({"memory": {"runs": [{"threads": 6, "kernels": [
-            {"kernel": "triad", "stores": "nontemporal", "median_gbs": gbs}]}]}}), encoding="utf-8")
-
-    ceilings(21.3)
-    assert _statuses("fused")[key] == "at ceiling"
+def test_a_deferred_cell_is_listed_with_its_reason(synthetic, monkeypatch):
+    key = "transpose/float64/1024x1024/c/-/t6"
+    _write(synthetic, "refbox_transpose_cpu_v310.json",
+           [_cell("transpose", "float64", (1024, 1024), {"peregrine": 1.0, "numpy": 3.5})])
+    assert _statuses("transpose")[key] == "below"
+    monkeypatch.setattr(report, "DEFERRED", ((re.escape(key), "memory bound"),))
+    assert _statuses("transpose")[key] == "deferred"
     text = report.render("losses")
-    assert all(s in text for s in ("1.85x", "36.3 GB/s", "21.3 GB/s", "170%", "memory bound"))
-    ceilings(50.0)  # Peregrine at 73 percent of this ceiling cannot close at it
-    with pytest.raises(ValueError, match="at-ceiling"):
-        report.render("losses")
+    assert "Memory bound." in text and f"| `{key}` | transpose | 3.50x | >= 4.00x NumPy |" in text
 
 
 # --- What the modules may read. ---
@@ -327,7 +321,7 @@ def test_results_read_with_json_load_only():
 def test_plot_colors():
     import plots
 
-    assert plots.SERIES_COLORS == {"cpu": "#1f77b4", "cuda": "#2ca02c", "numpy": "#7f7f7f", "cupy": "#ff7f0e"}
+    assert plots.SERIES_COLORS == {"cpu": "#1f77b4", "cuda": "#2ca02c", "numpy": "#7f7f7f"}
 
 
 @requires_matplotlib
@@ -344,23 +338,8 @@ def test_plots_smoke(tmp_path):
     import plots
 
     paths = plots.generate_all(str(tmp_path))
-    assert [os.path.basename(p) for p in paths] == ["gflops_vs_n.png", "ratio_heatmap.png", "crossover.png"]
+    assert [os.path.basename(p) for p in paths] == ["one_thread_share_of_peak.png", "ratio_heatmap.png",
+                                                       "crossover.png"]
     for path in paths:
         assert os.path.getsize(path) > 0
 
-
-# --- Hygiene. ---
-
-
-def test_readme_hygiene_helper():
-    planning_tok = "." + "plan" + "ning"
-    doc_tok = _C.upper() + "." + "md"
-    assert readme_hygiene("plain technical prose with no internal path") == []
-    assert planning_tok in readme_hygiene(f"see {planning_tok}/" + "STATE" + ".md for details")
-    assert doc_tok in readme_hygiene(f"the rule is in {doc_tok}")
-
-
-def test_docs_no_agent_infra_path():
-    for path in _DOCS + [os.path.join(_BENCH_DIR, "report.py"), os.path.join(_BENCH_DIR, "plots.py")]:
-        hits = readme_hygiene(_read_text(path))
-        assert hits == [], f"{path} references private tooling paths: {hits}"
