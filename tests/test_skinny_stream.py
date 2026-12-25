@@ -4,12 +4,12 @@ Once the operand a skinny product streams holds 12 MiB or more, gemm_skinny
 leaves the small kernel for two DRAM kernels: A x (n == 1, A's rows
 unit-stride), four rows of A at a time in vector lanes, and a short A times a
 long B (m <= 4 < n, B's rows unit-stride), in k blocks of 8 rows over tiles one
-64-byte line of a B row wide. Both compute every element as the same single
-FMA chain in k order from +0.0, stored as acc - (-0.0), so their bits must
-equal the scalar twin's and the small kernel's at every remainder they add:
-rows past a multiple of 4, k past a multiple of 4 (the quad) and of 8 (the
-block), columns past a tile, the last k block, both sides of the 12 MiB
-threshold, 1 and 6 threads, and the strided layouts they read in place.
+64-byte line of a B row wide. Both add in the one order all the kernels share,
+so their bits must equal the scalar twin's and the small kernel's at every
+remainder they add: rows past a multiple of 4, k past a multiple of 4 (the
+quad), of 8 (the block), and of 256 (the chain), columns past a tile, the last k
+block, both sides of the 12 MiB threshold, 1 and 6 threads, and the strided
+layouts they read in place.
 Normal operands make the bitwise comparisons sensitive to the summation order;
 small-integer operands, whose sums are exact, pin the values against NumPy.
 """
@@ -120,10 +120,11 @@ def test_matvec_layouts(dtype):
 
 
 # k = 5 is one short block with nothing to read ahead, 8 exactly one block,
-# 9 a block and a one-row block, 27 three blocks and a remainder. The column
+# 9 a block and a one-row block, 27 three blocks and a remainder, and 523 two
+# chains and a third of a block and three rows. The column
 # counts past a multiple of 64 leave the last tile 0, 1, 9, or 15 columns
 # short of the 16 float32 or 8 float64 columns of a full one.
-@pytest.mark.parametrize("k", [5, 8, 9, 27])
+@pytest.mark.parametrize("k", [5, 8, 9, 27, 523])
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_panel_every_m_k_and_column_remainder(dtype, k):
     n0 = -(-span(dtype, k) // 64) * 64
