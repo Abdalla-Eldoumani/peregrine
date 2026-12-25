@@ -17,8 +17,9 @@ int get_num_threads() noexcept;
 
 // Threads one call may use: the setting, capped by omp_get_max_threads() on the
 // calling thread (OpenMP's own limit, which OMP_NUM_THREADS or threadpoolctl
-// may have lowered), at least 1. Regions pass it as num_threads explicitly
-// because vcomp's default team ignores the affinity mask.
+// may have lowered), at least 1, and 1 in a process forked after the import.
+// Regions pass it as num_threads explicitly because vcomp's default team ignores
+// the affinity mask.
 int call_threads() noexcept;
 
 // Team size for a region doing `work` units: 1 when work < serial_below (no
