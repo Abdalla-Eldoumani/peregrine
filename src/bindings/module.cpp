@@ -272,10 +272,18 @@ void gemm_hook(const strided_in<T>& a, const strided_in<T>& b, const host_out<T>
     check_out("matmul", out, d.m, d.n);
     const auto& f = pg::cpu::detect();
     const bool avx2 = !Twin && f.avx2 && f.fma;
-    const auto kernel = Skinny ? (avx2 ? &pg::cpu::gemm_skinny<T> : &pg::cpu::gemm_skinny_naive<T>)
-                               : (avx2 ? &pg::cpu::gemm_small<T> : &pg::cpu::gemm_small_naive<T>);
-    nb::gil_scoped_release release;
-    kernel(a.data(), a.stride(0), a.stride(1), b.data(), b.stride(0), b.stride(1), out.data(), d.m, d.k, d.n);
+    const auto run = [&](auto kernel, auto... more) {
+        nb::gil_scoped_release release;
+        kernel(a.data(), a.stride(0), a.stride(1), b.data(), b.stride(0), b.stride(1), out.data(), d.m, d.k, d.n,
+               more...);
+    };
+    if (Skinny && avx2) {
+        run(&pg::cpu::gemm_skinny<T>, pg::cpu::skinny_streams<T>(d.m, d.k, d.n));
+    } else if (Skinny) {
+        run(&pg::cpu::gemm_skinny_naive<T>);
+    } else {
+        run(avx2 ? &pg::cpu::gemm_small<T> : &pg::cpu::gemm_small_naive<T>);
+    }
 }
 
 #if defined(PG_HAS_CUDA)
