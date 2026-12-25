@@ -85,7 +85,7 @@ their results equal `a*x + b*y` and `np.maximum(scale*x, 0)` exactly. On the GPU
 ## What is never changed for speed
 
 **No fast-math.** The library is compiled with `/fp:precise` on MSVC and the
-default floating-point model on GCC and Clang, never with `/fp:fast`,
+default floating-point model on GCC, never with `/fp:fast`,
 `-ffast-math` or `-funsafe-math-optimizations`. The compiler may not reorder
 sums, assume values are finite, or drop signed zeros.
 
