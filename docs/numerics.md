@@ -1,52 +1,110 @@
 # Numerics
 
-Peregrine is meant to be a drop-in for the NumPy calls it covers, so its
-results are held to a written contract rather than to "close enough". This page
-states that contract and the guarantees around it. Every clause below is
-enforced by the test suite, and the tests use one shared comparison helper per
-operation family so that no test can quietly loosen a bound.
+Peregrine stands in for a few NumPy calls, so this page says exactly how far a
+result may be from the right one, and where that number comes from. The test
+suite holds every kernel to it, and `python -m peregrine.check` tries the main
+promises on your own machine.
 
-## What is guaranteed
+## The same bits every time
 
-**No fast-math.** The library is compiled with `/fp:precise` on MSVC and GCC's
-default floating-point model. It is never built with `/fp:fast`, `-ffast-math`,
-or `-funsafe-math-optimizations`, so the compiler may not reorder sums, assume
-values are finite, or drop signed zeros. The GEMM kernels use fused
-multiply-add explicitly, which is the one contraction they rely on.
+On the CPU, an operation gives the same bits on any number of threads. Each
+output element is computed by one chain of operations, in an order that depends
+only on the shapes, and threads only decide who computes which elements. The
+same goes for memory layout: a matmul of Fortran-ordered inputs, transposed views
+or negative strides has the bits of the C-ordered product. The tests run every
+operation on 1 to 8 threads.
+
+This holds for one build of Peregrine on any CPU with AVX2 and FMA. Without them
+it uses plain kernels that keep the same bounds, and the larger products have
+other bits. On the GPU the order of adding belongs to cuBLAS.
+
+## How close a matmul is
+
+For `got = pg.matmul(a, b)` on the CPU, with inner dimension `k`:
+
+    |got - exact| <= min(k, 280) * eps * (|a| @ |b|) + k * s
+
+`exact` is the product without any rounding, `eps` is 2^-23 in float32 and 2^-52
+in float64, and `s` is the smallest subnormal number of the dtype. The factor
+stops at 280 however long `k` is. In a plain loop it grows with `k`, and float32
+runs out of digits: the sum of 33,554,432 ones stops at 16,777,216, because
+adding another 1 no longer changes it.
+
+It follows from the order Peregrine adds in. An element is a sum of `k`
+products. Every 256 of them go through one chain of fused multiply-adds that
+starts from zero, and the chains' sums are added in order, up to 256 chains. A
+longer `k` is cut in half until the pieces are that short, and the halves' sums
+are added. So a product is rounded at most 256 times in its chain, 255 times
+while the chains are added, and once for each time `k` was halved. That is 511
+roundings up to `k` = 65,536 and one more for each doubling after that. Each is
+off by at most half an `eps`, so the total stays under 280 `eps` for any `k` up
+to 2^64 (Higham, *Accuracy and Stability of Numerical Algorithms*, section 3.1).
+The last term covers products too small for the dtype, which are rounded to a
+whole number of `s`.
+
+NumPy leaves the order to its BLAS library. In any order at all, the error is at
+most `k * eps * (|a| @ |b|)` (Higham, section 3.5), so two results can differ by
+the two bounds together. That's what the suite allows when it compares float64
+with NumPy. It compares float32 with the float64 product.
+
+`tests/test_accuracy.py` checks the bound against exact arithmetic, on long thin
+products with random, all-positive and constant operands, and on operands chosen
+to nearly reach it. Random signs alone would miss a bad order, since their
+rounding errors cancel.
+
+A product that runs on the GPU is only held to the bound for any order.
+
+## Sums and means
+
+    sum:   |got - exact| <= 90 * eps * sum(|a|)
+    mean:  |got - exact| <= 90 * eps * sum(|a|) / count + s
+
+With `axis=None` and `axis=1` the elements are added in a pairwise tree whose
+leaves hold up to 128 of them. Along `axis=0`, blocks of 128 rows are added in
+order and the blocks are combined pairwise. An element is rounded at most 127
+times in its block and once for each level above it, which stays under 90 `eps`
+for any size that fits in memory.
+
+## The fused operations
+
+`fma3(x, y, z)` is the exact `x*y + z` rounded once, so no float is closer.
+NumPy's `x*y + z` rounds the product and then the sum, and the two can differ by
+
+    |got - numpy| <= eps * (|x*y| + |numpy|) + 2 * s
+
+When `x*y` nearly cancels `z` that is most of the result. With
+`x = y = 1 + 2^-30` and `z = -(1 + 2^-29)` in float64, `fma3` gives 2^-60, which
+is exact, and NumPy gives 0.
+
+`axpby` and `scaled_relu` round wherever NumPy's expressions do, so on the CPU
+their results equal `a*x + b*y` and `np.maximum(scale*x, 0)` exactly. On the GPU
+`axpby` may be fused, and is held to the bound above with both products in it.
+
+`transpose` moves values and computes nothing.
+
+## What is never changed for speed
+
+**No fast-math.** The library is compiled with `/fp:precise` on MSVC and the
+default floating-point model on GCC and Clang, never with `/fp:fast`,
+`-ffast-math` or `-funsafe-math-optimizations`. The compiler may not reorder
+sums, assume values are finite, or drop signed zeros.
 
 **NaN and Inf land where NumPy puts them.** A NaN or an infinity in the inputs
-produces NaN or an infinity of the same sign at the same output positions as
-the matching NumPy expression. `scaled_relu` propagates NaN the way
-`np.maximum` does, so a NaN input gives NaN, not 0. For the fused ops, when
-several NaNs meet in one element the result carries the payload of the first
-NaN operand in the written expression, quieted; that choice does not depend on
-array alignment or thread count. Which payload survives inside a matmul or a
-reduction is not part of the contract.
+gives a NaN or an infinity of the same sign at the same places as the matching
+NumPy expression. `scaled_relu` keeps a NaN the way `np.maximum` does. When
+several NaNs meet in one element of a fused operation, the result carries the
+payload of the first one in the written expression, quieted, whatever the
+array's alignment or the thread count. Which payload survives inside a matmul or
+a reduction isn't promised.
 
-**Results do not depend on the thread count.** Every operation returns the same
-bits whether it runs on one thread or six. The work is split so that each
-output element is always computed by one chain of operations in a fixed order;
-threads only decide who computes which elements. The same holds across operand
-layouts: a matmul with F-contiguous inputs, transposed views, or negative
-strides returns exactly the bits of the C-contiguous product. Repeated calls
-with the same inputs return the same bits.
+**The floating-point mode is left alone.** Peregrine doesn't turn on
+flush-to-zero or denormals-are-zero. If the calling thread has turned them on,
+the worker threads take over its mode for the call, so the result is the one a
+single thread would give.
 
-**Peregrine never changes the floating-point mode.** It does not enable
-flush-to-zero or denormals-are-zero. If the calling thread has enabled them,
-the worker threads adopt the caller's mode for the duration of the call, so
-the result is the one a single thread would produce under that mode.
-
-**Reductions are pairwise.** `sum` and `mean` with `axis=None` add in a
-pairwise tree with 128-element leaves, the order v3.0.0 used, so their bits
-are unchanged from v3.0.0. Along `axis=1` each row is reduced the same way.
-Along `axis=0` rows are summed in order within blocks of 128 rows and the
-block sums are combined pairwise, which keeps the error growth logarithmic in
-the number of blocks. `mean` divides by the count in the result dtype.
-
-**float64 matmul never goes to the GPU automatically.** The RTX 3060 Laptop GPU
-runs float64 at 1/64 of its float32 rate, slower than the CPU, so the router
-keeps every float64 host product on the CPU. GPU float32 products use full
-float32 arithmetic; TF32 is off unless `PEREGRINE_ALLOW_TF32` is set.
+**float64 matmul never goes to the GPU by itself.** The RTX 3060 Laptop GPU runs
+float64 at 1/64 of its float32 rate, slower than the CPU. GPU float32 products
+use full float32 arithmetic; TF32 is off unless `PEREGRINE_ALLOW_TF32` is set.
 
 ## Dtypes
 
@@ -59,52 +117,6 @@ float32 arithmetic; TF32 is off unless `PEREGRINE_ALLOW_TF32` is set.
 | two integers | float64 (NumPy keeps an integer type; Peregrine is a floating-point library) |
 | bool, float16, complex, object | `TypeError` naming the dtype |
 
-## The tolerance contract
-
-Peregrine's kernels add in a different order from NumPy's, so results agree to
-within a bound rather than bitwise. The bounds come from the standard
-forward-error analysis for each operation, with a margin constant of 4. They
-apply to elements where both results are finite; special values are compared
-exactly by position first.
-
-**matmul, float64.** For inner dimension `k`:
-
-    |got - ref| <= 1e-12 * |ref| + max(4 * k * eps64 * amax(a) * amax(b), 5e-324)
-
-where `amax` is the largest finite absolute entry of an operand and `eps64` is
-2^-52. The `k`-scaled term covers cancellation, where the relative error of a
-correct result can be large because the result itself is near zero. The
-subnormal floor keeps the bound meaningful for deep-denormal inputs.
-
-**matmul, float32.** Both Peregrine and NumPy are compared against the float64
-product of the same inputs. Peregrine must land within four times the larger of
-NumPy's own error and `k * eps32 * amax(a) * amax(b)`. Measuring against the
-float64 truth, rather than against NumPy, avoids penalizing a result for being
-closer to the true value than NumPy's.
-
-**sum and mean.** With `r` the number of elements reduced into each output and
-`S` the largest sum of absolute addends feeding one output:
-
-    sum:  |got - ref| <= 1e-12 * |ref| + max(4 * r * eps * S, smallest subnormal)
-    mean: the sum bound divided by r
-
-The bound is linear in `r` because NumPy itself sums sequentially along a
-non-contiguous axis, and the difference between two results can only be as
-small as the larger of their errors.
-
-**axpby, fma3, scaled_relu.** These do a constant amount of arithmetic per
-element, so the bound has no size term:
-
-    float64: |got - ref| <= 1e-12 * |ref| + 5e-324
-    float32: |got - ref| <= 8 * eps32 * |ref| + 1.4e-45
-
-against the unfused NumPy expression in the same dtype (`a*x + b*y`,
-`x*y + z`, `np.maximum(scale*x, 0)`). `fma3` rounds once, so it can be closer
-to the true value than NumPy's two roundings; the bound is two-sided, so it
-accepts that. `axpby` rounds the two products and then the sum, as NumPy does;
-on MSVC builds it is bitwise equal to NumPy, and GCC builds can contract it to
-a fused multiply-add and differ by one unit in the last place.
-
 ## Edge cases
 
 - `(m, 0) @ (0, n)` returns zeros and `(0, k) @ (k, n)` returns an empty
@@ -113,5 +125,5 @@ a fused multiply-add and differ by one unit in the last place.
   because the accumulation starts from +0.0.
 - `mean` over an empty axis returns NaN with NumPy's "Mean of empty slice"
   warning.
-- The legacy failure sizes of the 2024 kernel (1, 3, 7, 50, 250, 333, 750) stay
+- The sizes the first kernel got wrong in 2025 (1, 3, 7, 50, 250, 333, 750) stay
   in the test grid for both dtypes.
