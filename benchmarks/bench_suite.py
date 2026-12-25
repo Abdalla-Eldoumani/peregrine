@@ -1,20 +1,21 @@
 """The measurement matrix: every cell the project quotes, run under one protocol.
 
 A cell is (op, dtype, shape, layout, variant, threads, seed). Each cell builds
-its inputs once from a seeded default_rng, hands the same input objects to
-every contender (peregrine, numpy, and for the fused ops an allocation-free
-NumPy sequence too), and runs bench_matmul.run_cell: interleaved ABBA blocks,
-one shared batch size, bitwise verification of every sample, the CV gate with
-a fresh-process last chance, and clock discards. One JSON per invocation.
+its inputs and one output array per contender once, from a seeded default_rng,
+hands the same input objects to every contender, and runs bench_matmul.run_cell:
+interleaved ABBA blocks, one shared batch size, bitwise verification of every
+sample, the CV limit with a fresh-process last chance, and clock discards. Every
+call writes into its output array (out=), so neither library pays for a new one.
+One JSON per invocation.
 
 Work is selected by --group so a long matrix splits into background windows
 well under two hours each; --list prints a selection's cells and an estimated
 duration without running anything.
 
 Usage:
-    python benchmarks/bench_suite.py --group quick --out benchmarks/results/local/v3.1/quick.json
+    python benchmarks/bench_suite.py --group quick --smoke --threads 2
     python benchmarks/bench_suite.py --group matmul-square --list
-    OMP_NUM_THREADS=1 python benchmarks/bench_suite.py --group gemm-1t
+    python benchmarks/bench_suite.py --group readme --out benchmarks/results/refbox_readme.json
     python benchmarks/bench_suite.py --probe-spin
 """
 
@@ -51,17 +52,21 @@ from bench_matmul import (
     redact_paths,
     run_cell,
 )
-# The device chain timer hard-codes these constants, so the NumPy chain the
-# device chain is compared with must use the same ones.
-from bench_fused import A as CHAIN_A, B as CHAIN_B, SCALE as CHAIN_SCALE, _numpy_chain
 from conftest import assert_fused_close, assert_matmul_close, assert_reduce_close
 
+# The routing internals moved to a module of their own after v3.1.0, and the
+# suite can time an older build too.
+_routing = getattr(pg, "_routing", pg)
+
 HEADLINE_THREADS = 6
+# The constants of the native device chain timer, time_fused_chain in
+# src/cuda/fused.cu, so the NumPy chain it is compared with does the same work.
+CHAIN_A, CHAIN_B, CHAIN_SCALE = 2.0, 3.0, 1.0
 # A cell that keeps the CPU busy this long has spent the laptop's short-term
 # turbo budget (about 28 s at PL2 on the i7-10750H), so the next cell waits out
 # a cooldown as if a new series started.
 HEAVY_CELL_S = 10.0
-RESULTS_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "local", "v3.1")
+RESULTS_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "local")
 DTYPES = ("float32", "float64")
 
 # Square sizes mix tile multiples with 250/333/750/1000/1500/3000 so the
@@ -86,7 +91,7 @@ GPU_AUTO = tuple((n, n, n) for n in (128, 256, 512, 1024, 2048, 4096)) + ((1, 40
 # 1M, 4M, 16M and 32M elements.
 GPU_ELEMS = ((1024, 1024), (2048, 2048), (4096, 4096), (4096, 8192))
 GPU_OPS = ("gpu_matmul", "to_device", "from_device", "gpu_chain")
-GROUPS = ("quick", "overhead", "matmul-square", "matmul-rect", "matmul-layout",
+GROUPS = ("quick", "readme", "overhead", "matmul-square", "matmul-rect", "matmul-layout",
           "transpose", "reduce", "fused", "gemm-1t", "gpu")
 
 
@@ -124,11 +129,11 @@ class Cell:
         return cls(**d)
 
 
-def select(groups: list[str], seeds: list[int], cuda: bool) -> list[Cell]:
+def select(groups: list[str], seeds: list[int], cuda: bool, threads: int = HEADLINE_THREADS) -> list[Cell]:
     cells: list[Cell] = []
     for group in groups:
         def add(op, dtype, shape, **kw):
-            cells.extend(Cell(group, op, dtype, tuple(shape), seed=s, **kw) for s in seeds)
+            cells.extend(Cell(group, op, dtype, tuple(shape), seed=s, **{"threads": threads, **kw}) for s in seeds)
 
         if group == "quick":
             for dt in DTYPES:
@@ -142,11 +147,22 @@ def select(groups: list[str], seeds: list[int], cuda: bool) -> list[Cell]:
                     for axis in ("axis=None", "axis=0"):
                         add("sum", dt, shape, variant=axis)
                 for shape in ((32, 32), (2896, 2896)):
-                    for v in ("alloc", "out"):
-                        add("axpby", dt, shape, variant=v)
+                    add("axpby", dt, shape, variant="out")
             if cuda:
                 for n in (256, 2048):
                     add("matmul", "float32", (n, n, n), variant="auto")
+        elif group == "readme":
+            # What README.md quotes: its table, and the one-core chart.
+            for dt in DTYPES:
+                for n in (64, 512, 2048):
+                    add("matmul", dt, (n, n, n))
+                for n in GEMM_1T:
+                    add("matmul", dt, (n, n, n), threads=1)
+            add("sum", "float64", (4096, 4096), variant="axis=None")
+            add("fma3", "float32", (1024, 1024), variant="out")
+            if cuda:
+                add("gpu_matmul", "float32", (1024, 1024, 1024), variant="device")
+                add("matmul", "float32", (2048, 2048, 2048), variant="auto")
         elif group == "overhead":
             # Per-call cost: sizes where the work itself is a few nanoseconds.
             for dt in DTYPES:
@@ -157,8 +173,7 @@ def select(groups: list[str], seeds: list[int], cuda: bool) -> list[Cell]:
                     for axis in AXES:
                         add(op, dt, (8, 8), variant=axis)
                 for op in FUSED_OPS:
-                    for v in ("alloc", "out"):
-                        add(op, dt, (8, 8), variant=v)
+                    add(op, dt, (8, 8), variant="out")
         elif group == "matmul-square":
             for dt in DTYPES:
                 for n in SQUARE:
@@ -185,9 +200,8 @@ def select(groups: list[str], seeds: list[int], cuda: bool) -> list[Cell]:
         elif group == "fused":
             for op in FUSED_OPS:
                 for dt in DTYPES:
-                    for v in ("alloc", "out"):
-                        for shape in FUSED:
-                            add(op, dt, shape, variant=v)
+                    for shape in FUSED:
+                        add(op, dt, shape, variant="out")
         elif group == "gemm-1t":
             for dt in DTYPES:
                 for n in GEMM_1T:
@@ -213,10 +227,10 @@ def needs_cuda(cell: Cell) -> bool:
 
 
 def unsupported(cell: Cell) -> str | None:
-    if cell.op in FUSED_OPS and cell.variant == "out":
-        fn = getattr(pg, cell.op)
-        if "out" not in inspect.signature(fn).parameters:
-            return f"pg.{cell.op} has no out= parameter in this build"
+    if cell.op in GPU_OPS:
+        return None
+    if "out" not in inspect.signature(getattr(pg, cell.op)).parameters:
+        return f"pg.{cell.op} has no out= parameter in this build"
     return None
 
 
@@ -227,14 +241,6 @@ def _normal(rng, shape, dt):
     return rng.standard_normal(shape).astype(dt)
 
 
-def _positive(rng, shape, dt):
-    # The fused suite's distribution: strictly positive operands with positive
-    # coefficients never cancel, so the elementwise relative bound stays
-    # meaningful (with mixed signs |ref| collapses toward zero and the bound
-    # rejects the more accurate fused result).
-    return rng.standard_normal(shape).astype(dt) ** 2 + dt.type(0.5)
-
-
 def _build_matmul(cell: Cell):
     m, k, n = cell.shape
     dt = np.dtype(cell.dtype)
@@ -243,22 +249,27 @@ def _build_matmul(cell: Cell):
     b = _normal(rng, (n, k), dt).T if cell.layout == "a_bt" else _normal(rng, (k, n), dt)
     if cell.layout == "ff":
         a, b = np.asfortranarray(a), np.asfortranarray(b)
+    outs = [np.empty((m, n), dt) for _ in range(4)]
+    if pg.has_cuda():
+        # By default a CUDA build sends the larger float32 products to the GPU. The
+        # per-call cells keep that, since the check it makes is part of their time.
+        pg.set_backend("auto" if cell.variant == "auto" or cell.group == "overhead" else "cpu")
     contenders = [
-        Contender(PEREGRINE, lambda: pg.matmul(a, b)),
-        Contender("numpy", lambda: np.matmul(a, b)),
+        Contender(PEREGRINE, lambda: pg.matmul(a, b, out=outs[0])),
+        Contender("numpy", lambda: np.matmul(a, b, out=outs[1])),
     ]
 
     meta = {"flop": 2 * m * k * n}
-    if cell.variant == "auto" and hasattr(pg, "_host_backend_for"):
-        meta["route"] = pg._host_backend_for(a, b)
+    if cell.variant == "auto" and hasattr(_routing, "_host_backend_for"):
+        meta["route"] = _routing._host_backend_for(a, b)
         # v3.0.0 has no forced CPU entry, so its auto cells time auto and NumPy.
-        if pg.has_cuda() and hasattr(pg, "_matmul_cpu"):
+        if pg.has_cuda() and hasattr(_routing, "_matmul_cpu"):
             # The routing target is auto within 5 percent of the faster forced
             # route, so both forced routes run in the same cell.
             contenders[0].gpu = True
             contenders += [
-                Contender("peregrine_cpu", lambda: pg._matmul_cpu(a, b)),
-                Contender("peregrine_gpu", lambda: pg._matmul_gpu_staged(a, b), gpu=True),
+                Contender("peregrine_cpu", lambda: _routing._matmul_cpu(a, b, outs[2])),
+                Contender("peregrine_gpu", lambda: _routing._matmul_gpu_staged(a, b, outs[3]), gpu=True),
             ]
 
     def check(refs):
@@ -272,17 +283,22 @@ def _build_matmul(cell: Cell):
 def _build_transpose(cell: Cell):
     dt = np.dtype(cell.dtype)
     a = _normal(np.random.default_rng(cell.seed), cell.shape, dt)
-    # pg.transpose returns an owned C-contiguous copy, so the fair NumPy
-    # counterpart materializes one too; a.T alone is a free view.
+    po, no = (np.empty(cell.shape[::-1], dt) for _ in range(2))
+
+    def np_call():
+        # a.T alone is a free view; the work is copying it out in C order.
+        np.copyto(no, a.T)
+        return no
+
     contenders = [
-        Contender(PEREGRINE, lambda: pg.transpose(a)),
-        Contender("numpy", lambda: np.ascontiguousarray(a.T)),
+        Contender(PEREGRINE, lambda: pg.transpose(a, out=po)),
+        Contender("numpy", np_call),
     ]
 
     def check(refs):
         # Transposition moves values without arithmetic, so the oracle is exact.
         if not bitwise_equal(refs[PEREGRINE], refs["numpy"]):
-            raise AssertionError("pg.transpose differs from np.ascontiguousarray(a.T)")
+            raise AssertionError("pg.transpose differs from a.T")
 
     return contenders, check, {"bytes": 2 * a.nbytes}
 
@@ -292,9 +308,10 @@ def _build_reduce(cell: Cell):
     a = _normal(np.random.default_rng(cell.seed), cell.shape, dt)
     axis = {"axis=None": None, "axis=0": 0, "axis=1": 1}[cell.variant]
     pg_fn, np_fn = (pg.sum, np.sum) if cell.op == "sum" else (pg.mean, np.mean)
+    po, no = (np.empty(() if axis is None else a.shape[1 - axis], dt) for _ in range(2))
     contenders = [
-        Contender(PEREGRINE, lambda: pg_fn(a, axis=axis)),
-        Contender("numpy", lambda: np_fn(a, axis=axis)),
+        Contender(PEREGRINE, lambda: pg_fn(a, axis=axis, out=po)),
+        Contender("numpy", lambda: np_fn(a, axis=axis, out=no)),
     ]
 
     def check(refs):
@@ -307,76 +324,47 @@ def _build_fused(cell: Cell):
     dt = np.dtype(cell.dtype)
     rng = np.random.default_rng(cell.seed)
     n_in = {"axpby": 2, "fma3": 3, "scaled_relu": 1}[cell.op]
-    ops = [_positive(rng, cell.shape, dt) for _ in range(n_in)]
+    ops = [_normal(rng, cell.shape, dt) for _ in range(n_in)]
     x = ops[0]
-    o = np.empty_like(x)
-    po = np.empty_like(x)
-    # The suite's coefficients: axpby a=2, b=3; scaled_relu scale=3.
-    two, three, zero = dt.type(2.0), dt.type(3.0), dt.type(0.0)
-    use_out = cell.variant == "out"
-
+    po, no = np.empty_like(x), np.empty_like(x)
+    # The NumPy side is the expression one ufunc at a time into arrays it is
+    # given, since the expression itself allocates one per step.
     if cell.op == "axpby":
         y = ops[1]
         t = np.empty_like(x)
+        products = lambda: (dt.type(2) * x, dt.type(3) * y)  # noqa: E731
 
         def pg_call():
-            if use_out:
-                pg.axpby(x, y, a=2.0, b=3.0, out=po)
-                return po
-            return pg.axpby(x, y, a=2.0, b=3.0)
+            return pg.axpby(x, y, a=2.0, b=3.0, out=po)
 
-        def idiom():
-            return two * x + three * y
-
-        def noalloc():
-            np.multiply(x, two, out=o)
-            np.multiply(y, three, out=t)
-            np.add(o, t, out=o)
-            return o
+        def np_call():
+            np.multiply(x, dt.type(2), out=no)
+            np.multiply(y, dt.type(3), out=t)
+            return np.add(no, t, out=no)
     elif cell.op == "fma3":
         y, z = ops[1], ops[2]
+        products = lambda: (x * y,)  # noqa: E731
 
         def pg_call():
-            if use_out:
-                pg.fma3(x, y, z, out=po)
-                return po
-            return pg.fma3(x, y, z)
+            return pg.fma3(x, y, z, out=po)
 
-        def idiom():
-            return x * y + z
-
-        def noalloc():
-            np.multiply(x, y, out=o)
-            np.add(o, z, out=o)
-            return o
+        def np_call():
+            np.multiply(x, y, out=no)
+            return np.add(no, z, out=no)
     else:
+        products = tuple
 
         def pg_call():
-            if use_out:
-                pg.scaled_relu(x, scale=3.0, out=po)
-                return po
-            return pg.scaled_relu(x, scale=3.0)
+            return pg.scaled_relu(x, scale=3.0, out=po)
 
-        def idiom():
-            return np.maximum(three * x, zero)
+        def np_call():
+            np.multiply(x, dt.type(3), out=no)
+            return np.maximum(no, dt.type(0), out=no)
 
-        def noalloc():
-            np.multiply(x, three, out=o)
-            np.maximum(o, zero, out=o)
-            return o
-
-    contenders = [
-        Contender(PEREGRINE, pg_call),
-        Contender("numpy", idiom),
-        Contender("numpy_noalloc", noalloc),
-    ]
+    contenders = [Contender(PEREGRINE, pg_call), Contender("numpy", np_call)]
 
     def check(refs):
-        assert_fused_close(refs[PEREGRINE], refs["numpy"])
-        # The buffered sequence must be the same roundings as the expression,
-        # or the second NumPy contender would be timing a different computation.
-        if not bitwise_equal(refs["numpy_noalloc"], refs["numpy"]):
-            raise AssertionError("allocation-free NumPy sequence differs from the expression")
+        assert_fused_close(refs[PEREGRINE], refs["numpy"], *products())
 
     return contenders, check, {"bytes": (n_in + 1) * x.nbytes}
 
@@ -387,6 +375,7 @@ def _build_gpu_matmul(cell: Cell):
     rng = np.random.default_rng(cell.seed)
     a, b = _normal(rng, (m, k), dt), _normal(rng, (k, n), dt)
     xa, xb = pg.to_device(a), pg.to_device(b)
+    no = np.empty((m, n), dt)
     # Wall clock around an async launch measures the launch, so the device side
     # is timed by cudaEvents inside _cuda_time_matmul (transfer-free); fn is
     # only the untimed verification path.
@@ -397,7 +386,7 @@ def _build_gpu_matmul(cell: Cell):
             timer=lambda kk: pg._core._cuda_time_matmul(xa, xb, kk, 0) / 1e3,
             gpu=True,
         ),
-        Contender("numpy", lambda: np.matmul(a, b)),
+        Contender("numpy", lambda: np.matmul(a, b, out=no)),
     ]
 
     def check(refs):
@@ -426,8 +415,18 @@ def _build_transfer(cell: Cell):
 def _build_gpu_chain(cell: Cell):
     dt = np.dtype(cell.dtype)
     rng = np.random.default_rng(cell.seed)
-    x, y, z = (_positive(rng, cell.shape, dt) for _ in range(3))
+    x, y, z = (_normal(rng, cell.shape, dt) for _ in range(3))
     xd, yd, zd = pg.to_device(x), pg.to_device(y), pg.to_device(z)
+    t, u = np.empty_like(x), np.empty_like(x)
+
+    def numpy_chain():
+        np.multiply(x, dt.type(CHAIN_A), out=t)
+        np.multiply(y, dt.type(CHAIN_B), out=u)
+        np.add(t, u, out=t)
+        np.multiply(t, y, out=t)
+        np.add(t, z, out=t)
+        np.multiply(t, dt.type(CHAIN_SCALE), out=t)
+        return np.maximum(t, dt.type(0), out=t)
 
     def device_chain():
         t = pg.axpby(xd, yd, a=CHAIN_A, b=CHAIN_B)
@@ -441,11 +440,14 @@ def _build_gpu_chain(cell: Cell):
             timer=lambda kk: pg._core._cuda_time_fused(xd, yd, zd, kk, 0) / 1e3,
             gpu=True,
         ),
-        Contender("numpy", lambda: _numpy_chain(x, y, z)),
+        Contender("numpy", numpy_chain),
     ]
 
     def check(refs):
-        assert_fused_close(refs[PEREGRINE], refs["numpy"])
+        # What the first step rounds is carried through the product with y.
+        ax, by = dt.type(CHAIN_A) * x, dt.type(CHAIN_B) * y
+        first = np.abs(ax) + np.abs(by) + np.abs(ax + by)
+        assert_fused_close(refs[PEREGRINE], refs["numpy"], first * y, (ax + by) * y, z)
 
     return contenders, check, {"timer": "cudaEvent"}
 
@@ -640,18 +642,22 @@ def fresh_process_runner(smoke: bool):
 # Planning rates for this laptop (i7-10750H, RTX 3060 Laptop), rounded down from
 # the committed v3.0.0 curves; they size background windows, they are not
 # results.
-_CPU_GEMM = {(6, "float64"): 150e9, (6, "float32"): 300e9, (1, "float64"): 40e9, (1, "float32"): 80e9}
+_CPU_GEMM = {"float64": 40e9, "float32": 80e9}  # on one thread
 _GPU_GEMM = {"float32": 5e12, "float64": 0.15e12}
 _MEM_BW = 8e9
 _PCIE = 10e9
 _CALL = 3e-6
 
 
+def _gemm_rate(threads: int, dtype: str) -> float:
+    return _CPU_GEMM[dtype] * (0.45 + 0.55 * threads)
+
+
 def _est_per_call(cell: Cell) -> dict:
     item = np.dtype(cell.dtype).itemsize
     if cell.op in ("matmul", "gpu_matmul"):
         m, k, n = cell.shape
-        cpu = 2 * m * k * n / _CPU_GEMM[(cell.threads, cell.dtype)] + _CALL
+        cpu = 2 * m * k * n / _gemm_rate(cell.threads, cell.dtype) + _CALL
         if cell.op == "gpu_matmul":
             return {PEREGRINE: 2 * m * k * n / _GPU_GEMM[cell.dtype] + 10e-6, "numpy": cpu}
         return {PEREGRINE: cpu, "numpy": cpu}
@@ -664,7 +670,7 @@ def _est_per_call(cell: Cell) -> dict:
         return {PEREGRINE: t, "numpy": t}
     if cell.op in FUSED_OPS:
         t = 3 * nbytes / _MEM_BW + _CALL
-        return {PEREGRINE: t, "numpy": 2 * t, "numpy_noalloc": 1.5 * t}
+        return {PEREGRINE: t, "numpy": 1.5 * t}
     if cell.op in ("to_device", "from_device"):
         return {PEREGRINE: nbytes / _PCIE + 20e-6}
     # gpu_chain: three device passes against roughly ten NumPy array passes.
@@ -686,7 +692,7 @@ def estimate_cell_s(cell: Cell, proto: Protocol, clock_on: bool) -> float:
     oracle = 0.0
     if cell.op in ("matmul", "gpu_matmul") and cell.dtype == "float32":
         m, k, n = cell.shape
-        oracle = 2 * m * k * n / _CPU_GEMM[(HEADLINE_THREADS, "float64")]
+        oracle = 2 * 2 * m * k * n / _gemm_rate(cell.threads, "float64")
     return measured + switches * proto.switch_gap_s + oracle
 
 
@@ -705,11 +711,11 @@ def _fmt_s(s: float) -> str:
     return f"{s / 60:.1f} min" if s >= 120 else f"{s:.1f} s"
 
 
-def list_cells(groups, seeds, proto: Protocol, cooldown_s: float, clock_on: bool, cuda: bool,
+def list_cells(groups, seeds, proto: Protocol, cooldown_s: float, clock_on: bool, cuda: bool, threads: int,
                cell_cooldown_s: float = 10.0, cell_filter: str | None = None) -> None:
     grand = 0.0
     for g in groups:
-        cells = select([g], seeds, cuda)
+        cells = select([g], seeds, cuda, threads)
         if cell_filter:
             cells = [c for c in cells if re.search(cell_filter, c.id)]
         n_series = len({c.series for c in cells})
@@ -762,7 +768,8 @@ def probe_spin(
 ) -> dict:
     rng = np.random.default_rng(0)
     a, b = _normal(rng, (n, n), np.dtype("float64")), _normal(rng, (n, n), np.dtype("float64"))
-    calls = {"numpy": lambda: np.matmul(a, b), PEREGRINE: lambda: pg.matmul(a, b)}
+    po, no = np.empty((n, n)), np.empty((n, n))
+    calls = {"numpy": lambda: np.matmul(a, b, out=no), PEREGRINE: lambda: pg.matmul(a, b, out=po)}
     out = {}
     with pinned_threads(threads) as observed:
         for name, fn in calls.items():
@@ -805,7 +812,9 @@ def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--group", nargs="+", choices=GROUPS, default=["quick"])
     p.add_argument("--list", action="store_true", help="print the cells and an estimated duration, run nothing")
-    p.add_argument("--out", default=None, help="result JSON (default under benchmarks/results/local/v3.1/)")
+    p.add_argument("--out", default=None, help="result JSON (default under benchmarks/results/local/)")
+    p.add_argument("--threads", type=int, default=min(HEADLINE_THREADS, pg.get_num_threads()),
+                   help="threads for both libraries, except in gemm-1t (default: one per core, at most 6)")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--samples", type=int, default=None, help="samples per contender per cell (min 30)")
     p.add_argument("--warmups", type=int, default=None, help="warmup samples per contender per cell (min 5)")
@@ -825,7 +834,7 @@ def _parse(argv):
     p.add_argument("--priority", choices=("normal", "high"), default="normal",
                    help="process priority class for the measurement (Windows only)")
     p.add_argument("--max-strikes", type=int, default=3,
-                   help="CV-gate attempts before the fresh-process last chance (default 3)")
+                   help="attempts at the CV limit before the fresh-process last chance (default 3)")
     p.add_argument("--fresh-cooldown-s", type=float, default=120.0,
                    help="cooldown before the fresh-process last chance (default 120)")
     p.add_argument("--cell-cooldown-s", type=float, default=10.0,
@@ -911,11 +920,11 @@ def main(argv=None) -> int:
         return 0
 
     if args.list:
-        list_cells(args.group, args.seeds, proto, cooldown, clock_obj is not None, cuda, args.cell_cooldown_s,
-                   args.filter)
+        list_cells(args.group, args.seeds, proto, cooldown, clock_obj is not None, cuda, args.threads,
+                   args.cell_cooldown_s, args.filter)
         return 0
 
-    cells = [Cell.from_spec(json.loads(args.cell))] if args.cell else select(args.group, args.seeds, cuda)
+    cells = [Cell.from_spec(json.loads(args.cell))] if args.cell else select(args.group, args.seeds, cuda, args.threads)
     if args.filter:
         cells = [c for c in cells if re.search(args.filter, c.id)]
     try:
