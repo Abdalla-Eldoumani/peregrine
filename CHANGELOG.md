@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.2.0
+
+### Fixed
+
+- Matrix products keep their digits when the inner dimension is long. The kernels
+  for small and for thin products, and the plain one used without AVX2, added every
+  step into one running total, so the error grew with the length: a float32
+  `X.T @ X` on 1,000,000 rows was off by 4.5e-04, and a row of 33,554,432 ones times
+  a column of ones gave 16,777,216. Every kernel now adds in chains of 256 steps, as
+  the packed one did already, and the error stays under a bound that stops growing
+  with the length (`docs/numerics.md`). Products with an inner dimension over 256
+  can differ in the last bits from 3.1.0.
+- On Linux, a process forked after importing Peregrine no longer hangs at its first
+  threaded call. Its calls run on one thread.
+- The bound written for `fma3` left out the size of `x*y`, which matters when `x*y`
+  nearly cancels `z`. The results are the same as before; `docs/numerics.md` has the
+  right bound, and says where `axpby` and `scaled_relu` equal NumPy exactly.
+
+### Added
+
+- `python -m peregrine.check`, which tries the promises on your machine: the same
+  bits on 1 to 8 threads, the error against exact arithmetic, and a fork.
+- `out=` on `transpose`, `sum` and `mean`.
+
+### Changed
+
+- The package is called `peregrine-linalg`, because the name `peregrine` on PyPI is
+  someone else's. You still write `import peregrine`. Uninstall an older `peregrine`
+  first, since both put their files in the same folder.
+- Building for anything other than x86-64 stops with a message that says why.
+- The benchmarks write into arrays they are given on both sides, so neither library
+  is timed paying for new memory.
+
 ## 3.1.0
 
 A performance release. The API is unchanged except for the additions listed
@@ -60,7 +93,7 @@ README and `docs/benchmarks.md`.
 
 ## 3.0.0
 
-The v3 rebuild of the 2024 project: nanobind bindings with zero-copy NumPy
+The v3 rebuild of the 2025 project: nanobind bindings with zero-copy NumPy
 input, packed AVX2 GEMM kernels for float32 and float64, `transpose`, `sum`,
 `mean`, the fused `axpby`, `fma3` and `scaled_relu`, an optional cuBLAS
 backend with device-resident arrays, and a per-machine calibration that
