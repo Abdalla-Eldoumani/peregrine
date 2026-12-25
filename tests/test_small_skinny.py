@@ -1,12 +1,12 @@
 """The small and skinny GEMM kernels, through their private hooks.
 
-Both kernels compute every output element as one FMA chain in k order starting
-from +0.0 and store acc - (-0.0). The result therefore depends only on the
-operand values, and the suite holds it bitwise equal across everything that
+Both kernels add in the order src/cpu/gemm_order.hpp states: chains of 256 FMAs
+from +0.0, added to the element in k order. The result therefore depends only on
+the operand values, and the suite holds it bitwise equal across everything that
 must not change it: the AVX2 kernel and its scalar twin, the two kernels, every
 operand layout (C, F, transposed, strided, negative strides, odd strides on a
-length-1 dimension), every team size, and the packed engine wherever k fits in
-its first k panel. Against NumPy, small-integer operands give exact sums, so the
+length-1 dimension), every team size, and the packed engine, whose k panels are
+the same chains. Against NumPy, small-integer operands give exact sums, so the
 values must match exactly; random normal operands go through
 assert_matmul_close.
 
@@ -303,13 +303,18 @@ def test_mismatched_inner_dimension_raises():
 
 @pytest.mark.skipif(not AVX2, reason="the packed engine runs only on an AVX2 CPU")
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_packed_engine_agrees_within_its_first_k_panel(dtype):
-    # max(m, k, n) > 96 keeps matmul on the packed path; k <= KC makes its
-    # first panel the whole chain, the same one these kernels compute.
+def test_packed_engine_agrees(dtype):
+    # The shapes put matmul on each of its paths. The inner dimensions fall on
+    # and around the ends of the 256-step chains, and the block sizes these
+    # kernels read B in (8, 32, 64, 128, 170, 256, and 512 steps) cut them
+    # everywhere.
     kc = core._get_gemm_blocking(f32=dtype == np.float32)["kc"]
+    assert kc == 256
     shapes = [(97, 100, 130), (1, 200, 5000), (5000, kc, 3), (200, 1, 300), (128, kc, 128), (300, 4, 97)]
+    shapes += [(m, k, n) for k in (kc + 1, 2 * kc - 1, 2 * kc, 2 * kc + 3, 1000)
+               for m, n in ((5, 97), (97, 5), (1, 130), (2, 33), (3, 100), (4, 65), (130, 1), (9, 9))]
+    shapes += [(5, 20000, 6), (3, 20000, 5), (1, 65536, 1)]
     for m, k, n in shapes:
-        assert k <= kc
         rng = np.random.default_rng([m, k, n])
         a, b = normal(rng, (m, k), dtype), normal(rng, (k, n), dtype)
         packed = np.empty((m, n), dtype)
