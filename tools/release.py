@@ -4,8 +4,8 @@ One script for both the pull-request dry run and the tag run, so everything but
 the upload is exercised before a tag exists:
 
     python tools/release.py --dist dist --dry-run
-    python tools/release.py --dist dist --tag v3.1.0 --prepare
-    python tools/release.py --dist dist --tag v3.1.0 --publish
+    python tools/release.py --dist dist --tag v3.2.0 --prepare
+    python tools/release.py --dist dist --tag v3.2.0 --publish
 
 --prepare (implied by --dry-run) checks that the tag, pyproject.toml, and every
 file name carry the same version, writes the release notes (the version's
@@ -52,7 +52,7 @@ def distributions(dist: str, version: str) -> list[str]:
         raise SystemExit(f"no wheels or sdist in {dist}")
     for f in files:
         name = os.path.basename(f)
-        if not name.startswith(f"peregrine-{version}-") and name != f"peregrine-{version}.tar.gz":
+        if not name.startswith(f"peregrine_linalg-{version}-") and name != f"peregrine_linalg-{version}.tar.gz":
             raise SystemExit(f"{name} does not carry version {version}")
     return files
 
