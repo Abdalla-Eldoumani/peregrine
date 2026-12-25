@@ -43,7 +43,7 @@ def _kc(dtype):
 def _cpu_backend():
     # A CUDA build may auto-route a float32 product to the device; these tests
     # are about the CPU kernel.
-    prev = pg._backend
+    prev = pg._routing._backend
     pg.set_backend("cpu")
     yield
     pg.set_backend(prev)
