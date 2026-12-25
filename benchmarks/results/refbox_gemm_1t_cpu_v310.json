@@ -68,7 +68,7 @@
    "--clock-ceiling",
    "200",
    "--out",
-   "~/projects/serious-stuff/low-level/peregrine/benchmarks/results/local/v3.1/p9/gemm-1t_cpu_s0.json",
+   "gemm-1t_cpu_s0.json",
    "--group",
    "gemm-1t",
    "--seeds",
