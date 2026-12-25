@@ -1,24 +1,12 @@
-"""Fused elementwise suite: axpby, fma3, scaled_relu, both backends.
+"""The fused elementwise ops, axpby, fma3, and scaled_relu, on both backends.
 
-The CPU AVX2 kernels match the unfused NumPy expression, including exact NaN/Inf,
-across all dtypes and sizes 0 to 16M. Every CPU-vs-NumPy
-and GPU-vs-NumPy comparison routes through assert_fused_close (conftest), never an
-inline tolerance, exactly like the matmul and reduction suites. fma3 compares
-against the unfused NumPy x*y + z and the helper allows the single-rounding fused
-result to be at least as accurate (the elementwise-fused tolerance contract).
+On the host, axpby and scaled_relu round exactly where the NumPy expression
+does, so they must equal it. fma3 rounds once where x*y + z rounds twice, so it
+is held to assert_fused_close (conftest), and so is every op on the GPU. The
+operands have mixed signs, and some of them make x*y and z cancel, the case in
+which one rounding and two differ the most.
 
-The -k area names:
-
-    cpu and oracle  -> CPU AVX2 matches unfused NumPy, all dtypes/sizes
-    relu and nan    -> scaled_relu NaN propagation (the np.maximum trap)
-    thread          -> bitwise thread stability (OMP 1 vs N subprocess)
-    error           -> dtype rejection / promotion / same-shape errors
-    gpu             -> device grid-stride/float4 matches the same oracle
-    property        -> hypothesis property over drawn shapes + large @example
-
-GPU tests skip cleanly with a stated reason on a CPU-only build or a machine
-without a device, so the whole file stays green on the WSL/GCC
-clone and the default CPU-only Windows build.
+The GPU tests skip without a CUDA build and a device.
 """
 
 import os
@@ -49,38 +37,24 @@ DTYPES = [np.float32, np.float64]
 LARGE_SIZE = 16 * 1024 * 1024
 LARGE_ODD_SIZE = 16 * 1024 * 1024 - 1
 
-# The @gpu skip marker, copied verbatim from test_cuda.py: requires_cuda() is the
-# one gate (build flag AND a usable device). The bodies under it land in the GPU
-# plan; the marker resolves to a clean skip on CPU-only and WSL.
 _CUDA_OK, _CUDA_REASON = requires_cuda()
 gpu = pytest.mark.skipif(not _CUDA_OK, reason=_CUDA_REASON)
 
 
-# The three ops as (name, pg callable, unfused-NumPy oracle) triples. The oracle
-# is the UNFUSED expression in the operands' own dtype: axpby a*x+b*y, fma3 x*y+z
-# (assert_fused_close allows the fused single rounding to be at least as accurate
-# as the unfused two-rounding NumPy expression), scaled_relu maximum(scale*x, 0).
-#
-# axpby and fma3 use POSITIVE coefficients on POSITIVE operands (see _operands)
-# on purpose: a*x+b*y / x*y+z with mixed signs catastrophically cancels at some
-# elements, and at a cancellation element |ref| collapses toward zero while the
-# fused result equals the f64 truth EXACTLY (verified) -- so the unfused NumPy
-# reference is the one carrying a ~1 ULP error, and the fused contract's relative
-# bound (rtol*|ref|, no operand-magnitude atol -- the fixed tolerance contract)
-# becomes vacuous there and rejects the MORE accurate kernel. Testing accuracy at
-# operand scale (no cancellation) is the correct, non-flaky bar for an
-# elementwise op; the NaN/Inf positional behaviour is proven separately. scale is
-# positive likewise so scaled_relu's finite remainder stays at operand scale.
+# Each oracle returns the NumPy expression and the products it adds up, both in
+# the operands' own dtype.
 def _axpby_oracle(x, y, z):
-    return x.dtype.type(2.0) * x + x.dtype.type(3.0) * y
+    ax, by = x.dtype.type(2.0) * x, x.dtype.type(3.0) * y
+    return ax + by, (ax, by)
 
 
 def _fma3_oracle(x, y, z):
-    return x * y + z
+    xy = x * y
+    return xy + z, (xy,)
 
 
 def _scaled_relu_oracle(x, y, z):
-    return np.maximum(x.dtype.type(3.0) * x, x.dtype.type(0.0))
+    return np.maximum(x.dtype.type(3.0) * x, x.dtype.type(0.0)), ()
 
 
 def _axpby_call(x, y, z):
@@ -105,23 +79,31 @@ OPS = [
 OP_IDS = [o[0] for o in OPS]
 
 
+def _check_host(op_id, call, oracle, x, y, z):
+    got = np.asarray(call(x, y, z))
+    ref, terms = oracle(x, y, z)
+    if op_id == "fma3":
+        assert_fused_close(got, ref, *terms)
+    else:
+        assert got.dtype == ref.dtype
+        np.testing.assert_array_equal(got, ref)
+
+
+def _check_gpu(call, oracle, x, y, z):
+    ref, terms = oracle(x, y, z)
+    assert_fused_close(np.asarray(call(x, y, z)), ref, *terms)
+
+
 def _operands(shape, dtype, n_operands, seed=0):
-    # Distinct STRICTLY-POSITIVE finite content per operand. Distinct so a
-    # mis-wired operand (e.g. fma3 using x twice) is caught; positive so the
-    # oracle expression (a*x+b*y / x*y+z with positive coefficients) never
-    # catastrophically cancels -- a cancellation element drives |ref| toward zero
-    # and makes the fused contract's relative bound vacuous against the MORE
-    # accurate fused result (see the OPS comment). The +0.5 offset keeps values
-    # off zero and well above subnormal; the magnitudes stay O(1) so a*x+b*y and
-    # x*y+z never organically overflow, so any non-finite output traces to an
-    # injected special (the NaN/Inf test owns those).
+    # Mixed signs and distinct values per operand, so an op that read one of them
+    # twice would be caught. For three operands, every third z is -x*y as NumPy
+    # rounds it: NumPy's x*y + z is then 0 and fma3 gives the rounding error of
+    # the product.
     rng = np.random.default_rng(seed)
-    arrs = [
-        (rng.standard_normal(shape).astype(dtype) ** 2 + dtype(0.5))
-        for _ in range(n_operands)
-    ]
-    # pad to a 3-tuple so the call/oracle signatures are uniform; the extra
-    # arrays are ignored by ops that take fewer operands.
+    arrs = [(4 * rng.standard_normal(shape)).astype(dtype) for _ in range(n_operands)]
+    if n_operands == 3:
+        arrs[2].reshape(-1)[::3] = -(arrs[0] * arrs[1]).reshape(-1)[::3]
+    # the ops of fewer operands ignore the padding
     while len(arrs) < 3:
         arrs.append(arrs[0])
     return arrs[0], arrs[1], arrs[2]
@@ -141,10 +123,7 @@ def test_cpu_oracle_square(op_id, call, oracle, n_operands, dtype, size):
     # extent exercises both the full AVX2 block and the scalar remainder tail
     # (size not a multiple of 8/4). The odd legacy-killer sizes (1, 3, 7, 333) are
     # the tail probe; the round sizes are the full-vector path.
-    x, y, z = _operands((size, size), dtype, n_operands)
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    _check_host(op_id, call, oracle, *_operands((size, size), dtype, n_operands))
 
 
 @pytest.mark.parametrize("op_id,call,oracle,n_operands", OPS, ids=OP_IDS)
@@ -154,10 +133,7 @@ def test_cpu_oracle_zero_sized(op_id, call, oracle, n_operands, dtype):
     # dtype and shape, the boundary the binding's checked_bytes(0, n) and the
     # kernel's n==0 path must both handle without a write.
     for shape in [(0, 0), (0, 5), (5, 0)]:
-        x, y, z = _operands(shape, dtype, n_operands)
-        got = call(x, y, z)
-        ref = oracle(x, y, z)
-        assert_fused_close(np.asarray(got), ref)
+        _check_host(op_id, call, oracle, *_operands(shape, dtype, n_operands))
 
 
 @pytest.mark.parametrize("op_id,call,oracle,n_operands", OPS, ids=OP_IDS)
@@ -165,27 +141,20 @@ def test_cpu_oracle_zero_sized(op_id, call, oracle, n_operands, dtype):
 def test_cpu_oracle_rectangular(op_id, call, oracle, n_operands, dtype):
     # A non-square odd shape so the flat element count (m*n) lands off every
     # vector-width multiple in a different way than the square grid does.
-    x, y, z = _operands((333, 7), dtype, n_operands)
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    _check_host(op_id, call, oracle, *_operands((333, 7), dtype, n_operands))
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64"])
-def test_cpu_axpby_bitwise_equals_unfused(dtype):
-    # axpby's vector body is add(mul(a,x), mul(b,y)): two roundings, to match the
-    # unfused NumPy expression a*x + b*y (fma3 is the one op that rounds once).
-    # MSVC /fp:precise never fuses them, and on GCC, whose default FP model may
-    # fuse a multiply into the add that consumes it, an empty asm on each product
-    # keeps them apart. So every build is bitwise equal to the NumPy reference.
-    # The size spans many AVX2 blocks (8 f32 / 4 f64) AND a partial tail (+5 is
-    # not a multiple of either width).
+def test_cpu_axpby_equals_numpy_where_the_products_cancel(dtype):
+    # A compiler that fused a product into the sum would differ here: b*y is
+    # -(a*x) as rounded, so NumPy's sum is 0 and a fused one is the rounding error.
+    # The size spans many AVX2 blocks and a partial tail.
     n = 8 * 1000 + 5
     rng = np.random.default_rng(11)
-    x = (np.abs(rng.standard_normal((1, n))) + 0.5).astype(dtype)
-    y = (np.abs(rng.standard_normal((1, n))) + 0.5).astype(dtype)
-    got = np.asarray(pg.axpby(x, y, a=2.0, b=3.0))
-    np.testing.assert_array_equal(got, dtype(2.0) * x + dtype(3.0) * y)
+    x = rng.standard_normal((1, n)).astype(dtype)
+    y = -(dtype(0.1) * x)
+    assert not np.any(pg.axpby(x, y, a=0.1, b=1.0))
+    np.testing.assert_array_equal(pg.axpby(x, y, a=0.1, b=0.7), dtype(0.1) * x + dtype(0.7) * y)
 
 
 @pytest.mark.parametrize("op_id,call,oracle,n_operands", OPS, ids=OP_IDS)
@@ -196,22 +165,18 @@ def test_cpu_oracle_large(op_id, call, oracle, n_operands, dtype, n):
     # (1, n) examples rather than across the full cartesian grid (runtime). 16M-1
     # is odd so the very last element is a scalar-tail element after the last full
     # AVX2 block -- the legacy-killer class at scale.
-    x, y, z = _operands((1, n), dtype, n_operands)
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    _check_host(op_id, call, oracle, *_operands((1, n), dtype, n_operands))
 
 
 def test_cpu_oracle_int_promotes_to_float64():
-    # Integer operands promote to float64 (the wrapper's _resolve_dtype_multi),
-    # unlike NumPy which keeps int. The oracle is computed in float64 to match.
+    # Integer operands promote to float64, unlike NumPy which keeps int, so the
+    # reference is computed in float64. Small integers make every result exact.
     for op_id, call, oracle, n_operands in OPS:
-        x, y, z = (a.astype(np.int32) for a in _operands((7, 7), np.int64, n_operands))
-        got = call(x, y, z)
-        assert np.asarray(got).dtype == np.float64
-        xf, yf, zf = (a.astype(np.float64) for a in (x, y, z))
-        ref = oracle(xf, yf, zf)
-        assert_fused_close(np.asarray(got), ref)
+        x, y, z = (a.astype(np.int32) for a in _operands((7, 7), np.float64, n_operands))
+        got = np.asarray(call(x, y, z))
+        assert got.dtype == np.float64
+        ref, _ = oracle(*(a.astype(np.float64) for a in (x, y, z)))
+        np.testing.assert_array_equal(got, ref)
 
 
 # ---------------------------------------------------------------------------
@@ -282,9 +247,10 @@ def test_fma3_inf_times_zero_is_nan(dtype):
     # encountered in multiply" -- that IS the inf*0=NaN this test asserts the
     # kernel reproduces, so silence the expected warning at the oracle build.
     with np.errstate(invalid="ignore"):
-        ref = x * y + z
+        xy = x * y
+        ref = xy + z
     assert np.isnan(got[0, 0]) and np.isnan(got[0, n - 1])
-    assert_fused_close(got, ref)
+    assert_fused_close(got, ref, xy)
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64"])
@@ -300,8 +266,7 @@ def test_axpby_inf_operand_positions(dtype):
     x[0, n - 1] = -np.inf  # tail
     y[0, n // 2] = np.inf
     got = np.asarray(pg.axpby(x, y, a=2.0, b=-3.0))
-    ref = dtype(2.0) * x + dtype(-3.0) * y
-    assert_fused_close(got, ref)
+    np.testing.assert_array_equal(got, dtype(2.0) * x + dtype(-3.0) * y)
 
 
 # ---------------------------------------------------------------------------
@@ -315,9 +280,7 @@ _REJECTED_DTYPES = ["bool", "float16", "complex64", "complex128", "object"]
 @pytest.mark.parametrize("op_id,call,oracle,n_operands", OPS, ids=OP_IDS)
 @pytest.mark.parametrize("name", _REJECTED_DTYPES)
 def test_error_rejected_dtype_is_type_error(op_id, call, oracle, n_operands, name):
-    # Every op rejects the laundering set per operand, naming the dtype (the
-    # message must name its dtype, like the matmul suite). Reuses the shared
-    # _REJECT table via _resolve_dtype_multi, so the wording matches matmul's.
+    # Every op rejects these per operand, naming the dtype in matmul's words.
     x, y, z = _operands((2, 2), np.float64, n_operands)
     x = x.astype(name)
     with pytest.raises(TypeError, match=f"unsupported dtype {name}"):
@@ -346,8 +309,7 @@ def test_error_post_promotion_unsupported_dtype():
 
 
 def test_error_same_shape_mismatch_is_value_error():
-    # The fused-specific validation, no matmul analog: v1 is same-shape, NO
-    # broadcast, so a shape mismatch is a ValueError naming both shapes.
+    # The fused ops do not broadcast, so a mismatch is an error naming both shapes.
     with pytest.raises(ValueError, match="same shape"):
         pg.axpby(np.ones((2, 2)), np.ones((2, 3)))
     with pytest.raises(ValueError, match="same shape"):
@@ -776,33 +738,10 @@ def test_dram_team_cap_never_changes_bits(op, dtype):
 # 1e15 is not; routing the cap through np.float32 yields the nearest value.
 F32_MAX = float(np.float32(1e15))
 
-# STRICTLY-POSITIVE drawn elements. Positive (not arbitrary-sign) for the same
-# reason the oracle operands are: a*x+b*y / x*y+z with positive coefficients on
-# positive operands never catastrophically cancels, so the fused contract's
-# relative bound stays non-vacuous against the (verified) more-accurate fused
-# result. The lower bound is the smallest normal (denormals are still drawn via
-# allow_subnormal so the denormal path is exercised); the upper bound caps the
-# intermediate (amax^2 for fma3) below the overflow ceiling so a non-finite output
-# can only come from an injected special, which this property never injects.
-_F64_TINY = float(np.finfo(np.float64).tiny)
-_F32_TINY = float(np.finfo(np.float32).tiny)
-_F64_ELEMENTS = st.floats(
-    min_value=0.0,
-    max_value=1e100,
-    allow_nan=False,
-    allow_infinity=False,
-    allow_subnormal=True,
-    exclude_min=False,
-)
-_F32_ELEMENTS = st.floats(
-    min_value=0.0,
-    max_value=F32_MAX,
-    allow_nan=False,
-    allow_infinity=False,
-    allow_subnormal=True,
-    width=32,
-    exclude_min=False,
-)
+# Any sign, subnormals included. The cap keeps the products finite, so a
+# non-finite result could only be the kernel's doing.
+_F64_ELEMENTS = st.floats(-1e100, 1e100, allow_nan=False, allow_infinity=False)
+_F32_ELEMENTS = st.floats(-F32_MAX, F32_MAX, allow_nan=False, allow_infinity=False, width=32)
 _DTYPE = st.sampled_from((np.float32, np.float64))
 
 
@@ -829,13 +768,8 @@ def _drawn_fused(draw):
 @pytest.mark.parametrize("op_id,call,oracle,n_operands", OPS, ids=OP_IDS)
 @given(operands=_drawn_fused())
 def test_property_matches_unfused_numpy(op_id, call, oracle, n_operands, operands):
-    # The space-sampling twin of the oracle unit tests. Compare the pg op to the
-    # unfused NumPy expression via assert_fused_close across drawn shapes and
-    # elementwise-drawn values (denormals, signed zeros, boundary magnitudes).
-    x, y, z = operands
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    # Drawn shapes and drawn values: subnormals, signed zeros, boundary magnitudes.
+    _check_host(op_id, call, oracle, *operands)
 
 
 # Explicit shape examples that run first and do not count toward max_examples: the
@@ -844,15 +778,7 @@ def test_property_matches_unfused_numpy(op_id, call, oracle, n_operands, operand
 # stands in as a large flat extent with an odd tail). Each binds a single fixed
 # dtype/shape; the @given draw above is overridden per pin.
 def _fixed_operands(shape, dtype):
-    # Strictly positive, like _operands and the drawn elements: no cancellation,
-    # so the fused contract bound stays non-vacuous against the more-accurate
-    # fused result. These are the legacy-killer / large-tail @example pins.
-    rng = np.random.default_rng(0)
-    return (
-        rng.standard_normal(shape).astype(dtype) ** 2 + dtype(0.5),
-        rng.standard_normal(shape).astype(dtype) ** 2 + dtype(0.5),
-        rng.standard_normal(shape).astype(dtype) ** 2 + dtype(0.5),
-    )
+    return _operands(shape, dtype, 3)
 
 
 for _size in LEGACY_KILLER_SIZES:
@@ -870,15 +796,14 @@ test_property_matches_unfused_numpy = example(
 # ---------------------------------------------------------------------------
 # The device path matches the same oracle. The device-resident kernels
 # (grid-stride/float4) compute on pg.Array operands; the result, brought back
-# with from_device, must match the SAME assert_fused_close oracle as the CPU
-# path. The marker resolves to a clean skip on CPU-only and WSL. -k "gpu"
+# with from_device, is compared with the NumPy expression the host ops use. The
+# device compiler may fuse a product into a sum, so every op gets the bound.
+# -k "gpu"
 # ---------------------------------------------------------------------------
 
 
 # Device callables mirroring the host OPS table: to_device the operands the op
-# consumes, run the fused op (returns a pg.Array), from_device the result. The
-# oracle is the SAME unfused-NumPy expression as the host path (the _*_oracle
-# functions above), so the GPU is held to the identical assert_fused_close bound.
+# consumes, run the fused op (returns a pg.Array), from_device the result.
 #
 # Every pg.Array (the operands and the device result) is bound to a local and
 # explicitly del'd once the result is on the host, so the device handles are
@@ -928,10 +853,7 @@ def test_gpu_matches_oracle_square(op_id, call, oracle, n_operands, dtype, size)
     # not a multiple of the pack width); the odd legacy-killer sizes are the tail
     # probe. Both f32 and f64 route to the device (no f64 auto-route exclusion on
     # the fused device path -- the operands were explicitly placed there).
-    x, y, z = _operands((size, size), dtype, n_operands)
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    _check_gpu(call, oracle, *_operands((size, size), dtype, n_operands))
 
 
 @gpu
@@ -942,10 +864,7 @@ def test_gpu_matches_oracle_zero_sized(op_id, call, oracle, n_operands, dtype):
     # right shape/dtype, the boundary the kernel's n==0 zero-dim guard handles
     # without a launch (and from_device round-trips an empty buffer).
     for shape in [(0, 0), (0, 5), (5, 0)]:
-        x, y, z = _operands(shape, dtype, n_operands)
-        got = call(x, y, z)
-        ref = oracle(x, y, z)
-        assert_fused_close(np.asarray(got), ref)
+        _check_gpu(call, oracle, *_operands(shape, dtype, n_operands))
 
 
 @gpu
@@ -967,9 +886,7 @@ def test_gpu_matches_oracle_nan_inf(op_id, call, oracle, n_operands, dtype):
     x[0, 1] = np.inf
     x[0, n - 2] = -np.inf
     with np.errstate(invalid="ignore"):
-        got = call(x, y, z)
-        ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+        _check_gpu(call, oracle, x, y, z)
 
 
 @gpu
@@ -981,10 +898,7 @@ def test_gpu_matches_oracle_large(op_id, call, oracle, n_operands, dtype, n):
     # 16M-1 is odd so the last element is a scalar-tail element after the last full
     # float4/double2 pack -- the float4 OOB risk compute-sanitizer memcheck catches
     # A few explicit (1, n) examples, not the cartesian grid.
-    x, y, z = _operands((1, n), dtype, n_operands)
-    got = call(x, y, z)
-    ref = oracle(x, y, z)
-    assert_fused_close(np.asarray(got), ref)
+    _check_gpu(call, oracle, *_operands((1, n), dtype, n_operands))
 
 
 @gpu
@@ -1005,10 +919,10 @@ def test_gpu_mixed_residency_is_type_error():
 
 
 def test_fused_helper_smoke():
-    """The single toleranced path is importable and passes a trivial identity.
-
-    A non-gated everywhere-pass so the file stays
-    collectable even if every kernel were stripped.
-    """
+    """The bound scales with the products, not only with the result."""
     x = np.zeros((2, 2), np.float64)
     assert_fused_close(x, x.copy())
+    off = np.full((2, 2), 1e-16)
+    assert_fused_close(off, x, np.ones((2, 2)))
+    with pytest.raises(AssertionError):
+        assert_fused_close(off, x)
