@@ -68,7 +68,7 @@
    "--clock-ceiling",
    "200",
    "--out",
-   "~/projects/serious-stuff/low-level/peregrine/benchmarks/results/local/v3.1/p9/fused_cpu_s0.json",
+   "fused_cpu_s0.json",
    "--group",
    "fused",
    "--seeds",
