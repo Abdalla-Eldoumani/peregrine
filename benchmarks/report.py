@@ -9,8 +9,8 @@ benchmarks/results/*.json file with json.load: a results file is data, so
 nothing here evals or unpickles one. A missing file renders as an explicit
 "Not measured" line. A cell below 1.0x against any baseline must match a
 REASONS entry or rendering raises, so no loss is published without its reason.
-A cell the protocol closed as noisy is listed by id and never shown with a
-number.
+A noisy cell, one whose spread stayed above the limit on every attempt, shows no
+time, and its ratio is marked and given as the range over its seeds.
 """
 
 from __future__ import annotations
@@ -43,14 +43,18 @@ TITLES = {
 }
 BUILDS = {"cpu": "CPU-only build", "cuda": "CUDA build"}
 CEILINGS = "refbox_ceilings.json"
+# The suite's readme group. Until that file exists the README quotes the 3.1.0
+# matrix, whose calls returned new arrays.
+README_FILE = "refbox_readme.json"
 
 DOCS = {
-    "README.md": ("headline", "losses", "compare", "environment", "hardware"),
-    "docs/benchmarks.md": ("environment", "compare_full") + tuple(f"matrix_{g}_{b}" for g, b in MATRIX),
+    "README.md": ("one_core", "headline"),
+    "docs/benchmarks.md": ("environment", "hardware", "losses", "compare")
+    + tuple(f"matrix_{g}_{b}" for g, b in MATRIX),
 }
 
-# A ratio below 1.0 against any baseline needs a reason here (first match on the
-# cell id wins), or rendering raises.
+# A ratio below 1.0 against another library needs a reason here (first match on
+# the cell id wins), or rendering raises.
 REASONS = (
     (r"^matmul/float32/4096x4096x1/",
      "n = 1 makes this a matrix-vector product bound by streaming the 64 MiB left operand from "
@@ -58,98 +62,67 @@ REASONS = (
     (r"^gpu_matmul/float64/",
      "this GPU runs float64 at 1/64 of its float32 rate, below the CPU's own float64 throughput, "
      "which is why float64 never auto-routes to it"),
-    (r"^matmul/float32/[^/]+/c/auto/",
-     "auto runs the route it picks plus the routing check, so it trails that forced route by "
-     "the dispatch cost; its target is the band around the faster route"),
-    (r"^(axpby|fma3|scaled_relu)/[^/]+/[^/]+/c/alloc/",
-     "a new output pays for its allocation and first touch, which the preallocated NumPy "
-     "sequence never does"),
 )
 
-# A cell that misses its target and matches one of these is reported with the
-# closure's kind instead of "below". The evidence is always computed from the
-# JSON; "ceiling" selects the ceilings-file record that bounds the cell, and an
-# "at ceiling" closure with one must hold at 90 percent of it and 0.97x NumPy.
-CLOSURES = (
+# Why a cell that misses its target was left there (first match on the cell id wins).
+DEFERRED = (
     (r"^scaling/float(32|64)/2048x2048x2048/",
-     {"kind": "deferred",
-      "why": "per-thread timers show the six-thread compute is bound by the all-core clock under "
-             "the laptop's power limit; three approaches to the remaining synchronization cost were "
-             "measured (point-to-point step counters with two B buffers, prefetch of the next B "
-             "panel, and team-sized row blocks)"}),
+     "per-thread timers show the six-thread compute is bound by the all-core clock under the "
+     "laptop's power limit; three approaches to the remaining synchronization cost were measured "
+     "(point-to-point step counters with two B buffers, prefetch of the next B panel, and "
+     "team-sized row blocks)"),
     (r"^matmul/float(32|64)/(1x1x1|2x2x2|4x4x4|8x8x8|12x12x12|16x16x16)/c/-/t6",
-     {"kind": "deferred",
-      "why": "the call is bound by fixed costs, the Python wrapper, the argument checks, and NumPy's "
-             "own allocation of the result; three approaches were measured (the native fast entry "
-             "with the GIL held for small products, a single-block mode and vector row packing in "
-             "the small kernel, and a native public entry, which the project's rule for promoting a "
-             "function to native code did not allow)"}),
+     "the call is bound by fixed costs, the Python wrapper, the argument checks, and NumPy's own "
+     "allocation of the result; three approaches were measured (the native fast entry with the GIL "
+     "held for small products, a single-block mode and vector row packing in the small kernel, and a "
+     "native public entry)"),
     (r"^transpose/float(32|64)/8x8/c/-/t6",
-     {"kind": "deferred",
-      "why": "the call is bound by the Python wrapper and the result's allocation; three approaches "
-             "were measured (lane-load tiles without threading overhead at one thread, a separate "
-             "small-array path, and a native public entry, which the promotion rule did not allow)"}),
+     "the call is bound by the Python wrapper and the result's allocation; three approaches were "
+     "measured (lane-load tiles without threading overhead at one thread, a separate small-array "
+     "path, and a native public entry)"),
     (r"^fma3/float(32|64)/(8x8|32x32)/c/alloc/t6",
-     {"kind": "deferred",
-      "why": "against the expression that also allocates, the result's own allocation and the call's "
-             "fixed cost take a large share of the time, and at 32x32 four float64 arrays fill the L1 "
-             "cache; three approaches were measured (a one-thread path without a parallel region, a "
-             "four-vector loop with a 4K-aliasing direction, and a native public entry, which the "
-             "promotion rule did not allow)"}),
+     "against the expression that also allocates, the result's own allocation and the call's fixed "
+     "cost take a large share of the time, and at 32x32 four float64 arrays fill the L1 cache; three "
+     "approaches were measured (a one-thread path without a parallel region, a four-vector loop with "
+     "a 4K-aliasing direction, and a native public entry)"),
     (r"^matmul/float(32|64)/64x64x64/(at_b|a_bt|ff)/-/t6",
-     {"kind": "deferred",
-      "why": "NumPy places these arrays at any 16-byte offset in a cache line, and that placement "
-             "alone moves the C-order reference cell between runs; three approaches were measured "
-             "(F-order packing, reading a crowded column-major A in place with prefetch, and "
-             "two-thread splits by column panels with shared or per-member B packing)"}),
+     "NumPy places these arrays at any 16-byte offset in a cache line, and that placement alone moves "
+     "the C-order reference cell between runs; three approaches were measured (F-order packing, "
+     "reading a crowded column-major A in place with prefetch, and two-thread splits by column panels "
+     "with shared or per-member B packing)"),
 )
 
-HEADLINE = (
-    tuple(("matmul_square", "cpu", f"matmul/{dt}/{n}x{n}x{n}/c/-/t6")
-          for dt in DTYPES for n in (16, 64, 256, 512, 2048))
-    + (("matmul_rect", "cpu", "matmul/float32/1x4096x4096/c/-/t6"),
-       ("matmul_rect", "cpu", "matmul/float32/4096x64x4096/c/-/t6"),
-       ("matmul_rect", "cpu", "matmul/float64/1000x333x750/c/-/t6"))
-    + tuple(("matmul_layout", "cpu", f"matmul/float32/512x512x512/{lay}/-/t6") for lay in ("at_b", "a_bt", "ff"))
-    + (("transpose", "cpu", "transpose/float32/64x64/c/-/t6"),
-       ("transpose", "cpu", "transpose/float32/2048x2048/c/-/t6"),
-       ("transpose", "cpu", "transpose/float64/1000x3000/c/-/t6"),
-       ("reduce", "cpu", "sum/float32/64x64/c/axis=None/t6"),
-       ("reduce", "cpu", "sum/float64/4096x4096/c/axis=None/t6"),
-       ("reduce", "cpu", "mean/float32/1024x1024/c/axis=0/t6"),
-       ("reduce", "cpu", "mean/float64/1000000x16/c/axis=1/t6"))
-    + tuple(("fused", "cpu", f"{op}/float32/1024x1024/c/{v}/t6") for op in FUSED_OPS for v in ("alloc", "out"))
-    + tuple(("gpu", "cuda", f"matmul/float32/{n}x{n}x{n}/c/auto/t6") for n in (2048, 4096))
-)
-
-# The README's short comparison; every cell that got slower is added to it.
-COMPARE_SHORT = (
-    "matmul/float32/64x64x64/c/-/t6", "matmul/float32/2048x2048x2048/c/-/t6",
-    "matmul/float64/64x64x64/c/-/t6", "matmul/float64/2048x2048x2048/c/-/t6",
-    "matmul/float32/1x4096x4096/c/-/t6", "matmul/float32/512x512x512/at_b/-/t6",
-    "transpose/float32/2048x2048/c/-/t6", "sum/float64/4096x4096/c/axis=None/t6",
-    "axpby/float32/2896x2896/c/alloc/t6", "matmul/float32/2048x2048x2048/c/auto/t6",
+# The README's table. The suite's readme group measures every one of these.
+HEADLINE = tuple(
+    ("matmul_square", "cpu", f"matmul/{dt}/{n}x{n}x{n}/c/-/t6", "matmul")
+    for dt in DTYPES for n in (64, 512, 2048)
+) + (
+    ("reduce", "cpu", "sum/float64/4096x4096/c/axis=None/t6", "sum"),
+    ("fused", "cpu", "fma3/float32/1024x1024/c/out/t6", "fma3"),
+    ("gpu", "cuda", "gpu_matmul/float32/1024x1024x1024/c/device/t6", "matmul on the GPU, arrays already there"),
+    ("gpu", "cuda", "matmul/float32/2048x2048x2048/c/auto/t6", "matmul on the GPU, copies included"),
 )
 
 LAYOUT_ORDER = {"c": 0, "at_b": 1, "a_bt": 2, "ff": 3}
 LAYOUT_TEXT = {"c": "a @ b", "at_b": "a.T @ b", "a_bt": "a @ b.T", "ff": "a @ b, both F-order"}
 VARIANT_TEXT = {"alloc": "new output", "out": "out=", "auto": "auto route"}
 BASE_TEXT = {
-    "numpy": "NumPy", "numpy_noalloc": "NumPy, preallocated", "cupy": "CuPy",
+    "numpy": "NumPy", "numpy_noalloc": "NumPy, preallocated",
     "forced": "faster forced route", "own_c": "own C-layout time", "v3.0.0": "v3.0.0",
     "cpu_build": "the CPU-only build",
 }
 COLUMN_TEXT = {
-    "numpy": "NumPy", "numpy_noalloc": "NumPy prealloc", "cupy": "CuPy",
+    "numpy": "NumPy", "numpy_noalloc": "NumPy prealloc",
     "peregrine_cpu": "forced CPU", "peregrine_gpu": "forced GPU", "peregrine": "Peregrine",
 }
 RATIO_TEXT = {
-    "numpy": "ratio vs NumPy", "numpy_noalloc": "ratio vs prealloc", "cupy": "ratio vs CuPy",
+    "numpy": "ratio vs NumPy", "numpy_noalloc": "ratio vs prealloc",
     "forced": "auto vs faster forced", "own_c": "time vs own C", "v3.0.0": "ratio vs v3.0.0",
     "cpu_build": "time vs CPU-only build",
 }
-# Ratios that compare Peregrine with itself, shown as a percentage, never a loss.
-SELF = ("forced", "own_c", "cpu_build", "v3.0.0")
+# Ratios that compare Peregrine with itself, never a loss. The first four show as a percentage.
+PERCENT = ("forced", "own_c", "cpu_build", "v3.0.0")
+SELF = PERCENT + ("peregrine_cpu", "peregrine_gpu")
 
 
 # --- Reading. ---
@@ -193,11 +166,22 @@ def _row(key: str, cells: list) -> dict:
         "timer": c0.get("timer"), "names": list(c0.get("contenders", {})),
         "seeds": f"{len(ok)}/{len(cells)}",
         "status": "ok" if ok else ("noisy" if "noisy" in statuses else statuses[0]),
-        "stats": {}, "ratio": {}, "rate": {},
+        "stats": {}, "ratio": {}, "rate": {}, "noisy": {}, "range": {},
     }
-    if not ok:
-        return row
     med = statistics.median
+    if not ok:
+        # Only the plots draw a noisy cell's times, as open markers.
+        times: dict = {}
+        ratios: dict = {}
+        for c in cells:
+            per = {n: s["median_s"] for n, s in c.get("contenders", {}).items() if "median_s" in s}
+            for n, t in per.items():
+                times.setdefault(n, []).append(t)
+                if n != "peregrine" and "peregrine" in per:
+                    ratios.setdefault(n, []).append(t / per["peregrine"])
+        row["noisy"] = {n: med(t) for n, t in times.items()}
+        row["range"] = {n: (min(r), max(r)) for n, r in ratios.items()}
+        return row
     for name in ok[0]["contenders"]:
         per = [c["contenders"][name] for c in ok]
         row["stats"][name] = {
@@ -219,7 +203,7 @@ def _key_row(key: str) -> dict:
     op, dtype, shape, layout, variant, threads = key.split("/")
     return {"key": key, "op": op, "dtype": dtype, "shape": tuple(int(d) for d in shape.split("x")),
             "layout": layout, "variant": variant, "threads": int(threads[1:]), "status": "not measured",
-            "stats": {}, "ratio": {}, "rate": {}, "names": []}
+            "stats": {}, "ratio": {}, "rate": {}, "noisy": {}, "range": {}, "names": []}
 
 
 def _pg(row: dict) -> float:
@@ -317,6 +301,8 @@ def targets(row: dict) -> list:
         # Like for like on allocation above 64x64: out= against preallocated
         # NumPy, a new output against the expression that also allocates.
         m, n = shape
+        if "numpy_noalloc" not in row["names"]:  # written after 3.1.0, when both sides write into out=
+            return [("numpy", 2.0)]
         if m <= 64 and n <= 64:
             return [("numpy", 3.0), ("numpy_noalloc", 2.0)]
         return [("numpy_noalloc", 2.0)] if variant == "out" else [("numpy", 2.0)]
@@ -344,23 +330,24 @@ def status(row: dict) -> str:
         return "reference noisy"
     if all(row["ratio"][b] >= t for b, t in tg):
         return "met"
-    entry = _match(CLOSURES, row["key"])
-    return entry["kind"] if entry else "below"
+    return "deferred" if _match(DEFERRED, row["key"]) else "below"
 
 
 def losses() -> list:
-    """(file, row, baseline, ratio, reason) for every ratio below 1.0; one without a reason raises."""
+    """(row, baseline, ratio text, reason) for every ratio against another library below 1.0.
+
+    A noisy cell counts when any of its seeds was below; a loss without a reason raises.
+    """
     out = []
     for group, build in MATRIX:
-        rows = matrix_rows(group, build)
-        for row in (rows or {}).values():
-            for base, r in row["ratio"].items():
-                if base in SELF or r >= 1.0:
+        for row in (matrix_rows(group, build) or {}).values():
+            for base, (lo, hi) in {**{b: (r, r) for b, r in row["ratio"].items()}, **row["range"]}.items():
+                if base in SELF or lo >= 1.0:
                     continue
                 reason = _match(REASONS, row["key"])
                 if reason is None:
-                    raise ValueError(f"{row['key']} is {r:.2f}x against {base} and has no REASONS entry")
-                out.append((matrix_file(group, build), row, base, r, reason))
+                    raise ValueError(f"{row['key']} is {lo:.2f}x against {base} and has no REASONS entry")
+                out.append((row, base, fmt_noisy(lo, hi) if row["range"] else fmt_ratio(lo), reason))
     return out
 
 
@@ -378,8 +365,13 @@ def fmt_ratio(r: float) -> str:
     return f"{r:.2f}x"
 
 
+def fmt_noisy(lo: float, hi: float) -> str:
+    lo, hi = fmt_ratio(lo), fmt_ratio(hi)
+    return f"{lo} (noisy)" if lo == hi else f"{lo} to {hi} (noisy)"
+
+
 def fmt_pair(base: str, r: float) -> str:
-    return f"{(1 / r - 1) * 100:+.1f}%" if base in SELF else fmt_ratio(r)
+    return f"{(1 / r - 1) * 100:+.1f}%" if base in PERCENT else fmt_ratio(r)
 
 
 def target_text(base: str, t: float) -> str:
@@ -434,40 +426,67 @@ def _base_median(row: dict, base: str) -> float:
 # --- Blocks. ---
 
 
+def readme_rows() -> dict:
+    data = load(README_FILE)
+    if data is not None:
+        return summarize(data)
+    return {key: (matrix_rows(group, build) or {}).get(key) for group, build, key, _ in HEADLINE}
+
+
+def one_core(dtype: str) -> tuple:
+    """[(n, {library: share of the one-core FMA peak})] for the clean one-thread cells, and that peak in GF/s."""
+    data, ceil = load(README_FILE), load(CEILINGS)
+    rows = summarize(data) if data is not None else matrix_rows("gemm_1t", "cpu")
+    if rows is None or ceil is None:
+        return [], None
+    peak = next(f["total_gflops"] for f in ceil["fma"] if f["dtype"] == dtype and f["threads"] == 1)
+    cells = [r for r in rows.values() if r["threads"] == 1 and r["dtype"] == dtype and r["status"] == "ok"]
+    return [(r["shape"][0], {name: rate / peak for name, rate in r["rate"]["gflops"].items()})
+            for r in sorted(cells, key=lambda r: r["shape"])], peak
+
+
+def render_one_core() -> str:
+    shares = [dict(one_core(dt)[0]) for dt in DTYPES]
+    clean = shares[0].keys() & shares[1].keys()
+    if not clean:
+        return not_measured(README_FILE)
+    n = max(clean)
+    f32, f64 = shares[0][n], shares[1][n]
+    own = load(README_FILE)
+    m = (own or load(matrix_file("gemm_1t", "cpu")))["manifest"]
+    memory = ("Both wrote into arrays they were given." if own is not None else
+              "Both returned a new array, which cost NumPy new pages from Windows every time while Peregrine reused a "
+              "freed one, so part of the gap is memory.")
+    return (f"This is one core of an {_short_cpu(m.get('cpu_brand'))}, with version {m.get('peregrine_version')}. At "
+            f"{n}x{n} in float32, Peregrine runs at {f32['peregrine']:.0%} of the fastest the chip can do fused "
+            f"multiply-adds, and OpenBLAS, which NumPy uses, runs at {f32['numpy']:.0%}. In float64 it's "
+            f"{f64['peregrine']:.0%} and {f64['numpy']:.0%}. {memory}")
+
+
 def render_headline() -> str:
-    cache: dict = {}
-    out = []
-    for group, build, key in HEADLINE:
-        if (group, build) not in cache:
-            cache[group, build] = matrix_rows(group, build)
-        rows = cache[group, build]
-        row = rows.get(key) if rows else None
-        if row is None:
-            row = _key_row(key)
-            out.append([op_text(row), row["dtype"], shape_text(row), row["threads"]] + ["-"] * 5 + ["not measured"])
-            continue
-        cell = status(row)
-        for base, t in targets(row):
-            r = row["ratio"].get(base)
-            if r is None:
-                out.append([op_text(row), row["dtype"], shape_text(row), row["threads"], BASE_TEXT[base],
-                            "-", "-", "noisy" if cell == "noisy" else "-", target_text(base, t), cell])
-                continue
-            verdict = "met" if r >= t else (cell if cell in ("at ceiling", "deferred") else "below")
-            out.append([op_text(row), row["dtype"], shape_text(row), row["threads"], BASE_TEXT[base],
-                        fmt_time(_base_median(row, base)), fmt_time(_pg(row)), fmt_pair(base, r),
-                        target_text(base, t), verdict])
-    missing = sorted({matrix_file(g, b) for g, b, _ in HEADLINE if cache.get((g, b)) is None})
-    caption = (
-        "Representative cells from the full matrix. Times are medians of the timed samples; both "
-        "libraries ran at the thread count in the threads column. The ratio is the baseline's median "
-        "time divided by Peregrine's, so above 1.00x Peregrine is faster; a percentage compares "
-        "Peregrine with its own reference route. The auto rows come from the CUDA build, the rest "
-        "from the CPU-only build."
-    )
-    header = ["operation", "dtype", "shape", "threads", "baseline", "baseline median",
-              "Peregrine median", "ratio", "target", "status"]
-    return "\n\n".join([caption, table(header, out)] + [not_measured(n) for n in missing])
+    rows, out = readme_rows(), []
+    for _, _, key, label in HEADLINE:
+        row = rows.get(key) or _key_row(key)
+        base = "numpy_noalloc" if "numpy_noalloc" in row["names"] else "numpy"
+        if row["status"] == "ok":
+            cells = [fmt_time(row["stats"][base]["median"]), fmt_time(_pg(row)), fmt_ratio(row["ratio"][base])]
+        else:
+            cells = ["-", "-", fmt_noisy(*row["range"][base]) if base in row["range"] else row["status"]]
+        out.append([label, row["dtype"], shape_text(row)] + cells)
+    own = load(README_FILE)
+    first = own or load(matrix_file("matmul_square", "cpu"))
+    if first is None:
+        return not_measured(README_FILE)
+    m, gpu = first["manifest"], (own or load(matrix_file("gpu", "cuda")) or first)["manifest"].get("gpu")
+    memory = ("Both wrote into arrays they were given, so neither paid for new memory." if own is not None else
+              "Each call returned a new array, except fma3, which wrote into one it was given. From 512 KiB up "
+              "Peregrine reuses an array that was freed and NumPy gets new pages from Windows every time, so part of "
+              "the gap at 512 and above is memory.")
+    caption = (f"Median times of Peregrine {m.get('peregrine_version')} and NumPy {m.get('numpy')} with OpenBLAS, six "
+               f"threads each, on an {_short_cpu(m.get('cpu_brand'))}" + (f" with an {gpu}" if gpu else "")
+               + f". The ratio is NumPy's time divided by Peregrine's. {memory} Where the timings never settled, the "
+               "ratio is the range over the runs, marked noisy.")
+    return "\n\n".join([caption, table(["operation", "dtype", "shape", "NumPy", "Peregrine", "ratio"], out)])
 
 
 def scaling_rows() -> list | None:
@@ -489,96 +508,55 @@ def scaling_rows() -> list | None:
         else:
             row["pg"] = _pg(r1) / _pg(r6)
             row["blas"] = r1["stats"]["numpy"]["median"] / r6["stats"]["numpy"]["median"]
-            entry = _match(CLOSURES, row["key"])
-            row["status"] = "met" if row["pg"] >= 0.9 * row["fma"] else (entry["kind"] if entry else "below")
+            row["status"] = ("met" if row["pg"] >= 0.9 * row["fma"] else
+                             "deferred" if _match(DEFERRED, row["key"]) else "below")
         out.append(row)
     return out
 
 
-def _ceiling(ceil: dict, spec: tuple) -> tuple:
-    if spec[0] == "fma":
-        _, dtype, threads = spec
-        f = next(f for f in ceil["fma"] if f["dtype"] == dtype and f["threads"] == threads)
-        return f["total_gflops"], "GF/s", f"{f['threads']}-thread {dtype} FMA peak"
-    _, kernel, stores, threads = spec
-    run = next(r for r in ceil["memory"]["runs"] if r["threads"] == threads)
-    k = next(k for k in run["kernels"] if k["kernel"] == kernel and k["stores"] == stores)
-    return k["median_gbs"], "GB/s", f"{run['threads']}-thread {kernel} bandwidth ({stores} stores)"
-
-
-def _closure_evidence(row: dict, entry: dict, ceil: dict | None) -> str:
-    worst = min(targets(row), key=lambda bt: row["ratio"][bt[0]] / bt[1])
-    text = f"{fmt_pair(worst[0], row['ratio'][worst[0]])} against {BASE_TEXT[worst[0]]} (target {target_text(*worst)})"
-    if "ceiling" not in entry:
-        return text
-    if ceil is None:
-        return f"{text}; {not_measured(CEILINGS)}"
-    value, unit, name = _ceiling(ceil, entry["ceiling"])
-    rate = row["rate"]["gflops" if unit == "GF/s" else "gbps"]["peregrine"]
-    vs_numpy = [row["ratio"][b] for b, _ in targets(row) if b not in SELF]
-    if entry["kind"] == "at ceiling" and (rate < 0.9 * value or min(vs_numpy, default=1.0) < 0.97):
-        raise ValueError(f"{row['key']} does not meet the at-ceiling rule: {rate:.1f} {unit} against {value:.1f}")
-    return f"{text}; Peregrine at {rate:.1f} {unit}, {rate / value:.0%} of the {name}, {value:.1f} {unit}"
+def _by_reason(header: list, rows: list) -> list:
+    """One paragraph and one table for each reason; rows is [(reason, table row)]."""
+    parts = []
+    for why in dict.fromkeys(why for why, _ in rows):
+        parts += [why[0].upper() + why[1:] + ".", table(header, [r for w, r in rows if w == why])]
+    return parts
 
 
 def render_losses() -> str:
-    loss = losses()
-    parts = ["**Below 1.00x.** Every measured ratio below one: the baseline's median time divided by "
-             "Peregrine's, both libraries at the thread count in the cell id, with the reason."]
-    if loss:
-        parts.append(table(["cell", "results file", "baseline", "ratio", "reason"],
-                           [[f"`{row['key']}`", f"`{f}`", BASE_TEXT[b], fmt_ratio(r), why]
-                            for f, row, b, r, why in loss]))
-    else:
-        parts.append("No measured cell is below 1.00x against any baseline.")
+    parts = ["**Slower than another library.** Every cell whose ratio is below 1.00x, or was in one of its seeds."]
+    loss = [(why, [f"`{row['key']}`", BASE_TEXT[b], text]) for row, b, text, why in losses()]
+    parts += _by_reason(["cell", "baseline", "ratio"], loss) or ["None."]
 
-    ceil = load(CEILINGS)
-    closed, below, spot, noisy, missing = [], [], [], [], []
+    left, below, spot, missing = [], [], [], []
     for group, build in MATRIX:
-        data = load(matrix_file(group, build))
-        if data is None:
+        rows = matrix_rows(group, build)
+        if rows is None:
             missing.append(matrix_file(group, build))
             continue
-        ids = [c["id"] for c in data["cells"] if c["status"] == "noisy"]
-        if ids:
-            noisy.append(f"- {TITLES[group]}, {BUILDS[build]}: " + ", ".join(f"`{i}`" for i in ids))
-        name = f"`{matrix_file(group, build)}`"
-        for row in sorted(matrix_rows(group, build).values(), key=_sort_key):
+        for row in sorted(rows.values(), key=_sort_key):
             st = status(row)
-            if st in ("at ceiling", "deferred"):
-                entry = _match(CLOSURES, row["key"])
-                closed.append([f"`{row['key']}`", name, st, _closure_evidence(row, entry, ceil), entry["why"]])
-            elif st == "outside 5%":
-                spot.append(f"`{row['key']}` in {name} ({(1 / row['ratio']['cpu_build'] - 1) * 100:.1f}% slower "
-                            "than the CPU-only build)")
-            elif st == "below":
-                tg = [(b, t) for b, t in targets(row) if row["ratio"][b] < t]
-                below.append(f"`{row['key']}` in {name} (" + "; ".join(
-                    f"{fmt_pair(b, row['ratio'][b])}, target {target_text(b, t)}" for b, t in tg) + ")")
+            if st == "outside 5%":
+                spot.append(f"- `{row['key']}`, {(1 / row['ratio']['cpu_build'] - 1) * 100:.1f}% slower")
+            elif st in ("deferred", "below"):
+                for b, t in targets(row):
+                    if row["ratio"][b] < t:
+                        line = [f"`{row['key']}`", TITLES[group], fmt_pair(b, row["ratio"][b]), target_text(b, t)]
+                        (left if st == "deferred" else below).append((_match(DEFERRED, row["key"]), line))
     for row in scaling_rows() or ():
-        name = f"`{matrix_file('gemm_1t', 'cpu')}`, `{matrix_file('matmul_square', 'cpu')}`"
-        if row["status"] in ("at ceiling", "deferred"):
-            entry = _match(CLOSURES, row["key"])
-            closed.append([f"`{row['key']}`", name, row["status"],
-                           f"Peregrine {fmt_ratio(row['pg'])} from {row['lo']} to {row['hi']} threads, OpenBLAS "
-                           f"{fmt_ratio(row['blas'])}, measured FMA peak ratio {fmt_ratio(row['fma'])}",
-                           entry["why"]])
-        elif row["status"] == "below":
-            below.append(f"`{row['key']}` in {name} ({fmt_ratio(row['pg'])}, gate {fmt_ratio(0.9 * row['fma'])})")
+        if row["status"] in ("deferred", "below"):
+            line = [f"`{row['key']}`", "thread scaling", f"{fmt_ratio(row['pg'])} (OpenBLAS {fmt_ratio(row['blas'])})",
+                    f">= 90% of the FMA peak's {fmt_ratio(row['fma'])}"]
+            (left if row["status"] == "deferred" else below).append((_match(DEFERRED, row["key"]), line))
 
-    parts.append("**Closed below target.** Cells that miss their target and are closed at a measured "
-                 "ceiling or deferred; every number is computed from the results files.")
-    parts.append(table(["cell", "results file", "closure", "evidence", "reason"], closed) if closed else "None.")
-    parts.append("**Below target, not closed.**")
-    parts.append("\n".join(f"- {b}" for b in below) if below else "None.")
-    parts.append("**CUDA build spot check.** The CUDA build runs the same CPU code; its host cells are "
-                 "compared with the CPU-only build's, and these differ by more than 5 percent. The two builds "
-                 "were measured hours apart; a recheck that alternated the builds back to back on these cells "
-                 "found no difference beyond the run-to-run noise.")
-    parts.append("\n".join(f"- {c}" for c in spot) if spot else "None.")
-    parts.append("**Noisy.** These cells stayed above the CV limit on every attempt, including the "
-                 "fresh-process retry, so the protocol publishes no number for them.")
-    parts.append("\n".join(noisy) if noisy else "None.")
+    header = ["cell", "table", "measured", "target"]
+    parts.append("**Faster than NumPy, but short of its target.** These were left where they are, for the reason given.")
+    parts += _by_reason(header, left) or ["None."]
+    if below:
+        parts += ["**Short of its target, with no reason yet.**", table(header, [r for _, r in below])]
+    parts.append("**The CUDA build's host calls.** The CUDA build runs the same CPU code, and these cells took more "
+                 "than 5 percent longer on it than on the CPU-only build. The two were measured hours apart; run back "
+                 "to back, alternating, they showed no difference beyond the noise between runs.")
+    parts.append("\n".join(spot) if spot else "None.")
     return "\n\n".join(parts + [not_measured(n) for n in missing])
 
 
@@ -626,6 +604,10 @@ def render_hardware() -> str:
     return "\n\n".join(parts)
 
 
+def _short_cpu(brand: str) -> str:
+    return re.sub(r"\((R|TM)\)|\bCPU\b|@.*", "", brand or "unknown CPU").strip()
+
+
 def _power_plan(text: str) -> str:
     m = re.search(r"\(([^)]+)\)", text or "")
     return m.group(1) if m else str(text)
@@ -663,6 +645,7 @@ ENV_FIELDS = (
 
 def render_environment() -> str:
     files = [matrix_file(g, b) for g, b in MATRIX] + [quick_file(b, v) for b in ("cpu", "cuda") for v in ("v300", "v310")]
+    files += [README_FILE] if load(README_FILE) is not None else []
     loaded = {f: load(f) for f in files}
     present = {f: d for f, d in loaded.items() if d is not None}
     if not present:
@@ -698,7 +681,7 @@ def _compare_cell(r: dict | None, name: str) -> str:
     return fmt_time(r["stats"][name]["median"])
 
 
-def render_compare(short: bool) -> str:
+def render_compare() -> str:
     out, missing = [], []
     for build in ("cpu", "cuda"):
         old_d, new_d = load(quick_file(build, "v300")), load(quick_file(build, "v310"))
@@ -709,8 +692,6 @@ def render_compare(short: bool) -> str:
         for key in sorted({**new, **old}, key=lambda k: _sort_key(old.get(k) or new[k])):
             a, b = old.get(key), new.get(key)
             speedup = _pg(a) / _pg(b) if a and b and a["status"] == b["status"] == "ok" else None
-            if short and key not in COMPARE_SHORT and not (speedup is not None and speedup < 1.0):
-                continue
             row = a or b
             out.append([op_text(row), row["dtype"], shape_text(row), row["threads"],
                         _compare_cell(a, "numpy"), _compare_cell(b, "numpy"),
@@ -722,8 +703,6 @@ def render_compare(short: bool) -> str:
         "speedup is the v3.0.0 time divided by the v3.1.0 time; both libraries ran at the thread count "
         "in the threads column."
     )
-    if short:
-        caption += " A selection, plus every cell that got slower; the full list is in docs/benchmarks.md."
     header = ["operation", "dtype", "shape", "threads", "NumPy, v3.0.0 run", "NumPy, v3.1.0 run",
               "Peregrine v3.0.0", "Peregrine v3.1.0", "speedup"]
     parts = [caption, table(header, out)] if out else []
@@ -757,7 +736,7 @@ def _applies(row: dict, base: str) -> bool:
 def matrix_table(rows: list) -> str:
     names = [n for n in COLUMN_TEXT if any(n in r["names"] for r in rows)]
     auto = any(r["variant"] == "auto" for r in rows)
-    bases = [b for b in ("numpy", "numpy_noalloc", "cupy") if b in names]
+    bases = [b for b in ("numpy", "numpy_noalloc") if b in names]
     bases += [b for b, flag in (("forced", auto), ("own_c", any(r.get("has_ref") for r in rows)),
                                 ("v3.0.0", any(r.get("has_v300") for r in rows)),
                                 ("cpu_build", any(r.get("cuda_host") for r in rows))) if flag]
@@ -778,8 +757,12 @@ def matrix_table(rows: list) -> str:
             line += [fmt_time(s[k]) if s else "-" for k in keys]
         for b in bases:
             r = row["ratio"].get(b)
-            noisy = row["status"] == "noisy" and _applies(row, b)
-            line.append(fmt_pair(b, r) if r is not None else ("noisy" if noisy else "-"))
+            if r is not None:
+                line.append(fmt_pair(b, r))
+            elif b in row["range"]:
+                line.append(fmt_noisy(*row["range"][b]))
+            else:
+                line.append("noisy" if row["status"] == "noisy" and _applies(row, b) else "-")
         if rate:
             line.append(f"{row['rate']['gbps']['peregrine']:.1f} GB/s" if ok else "-")
         line += ["; ".join(target_text(b, t) for b, t in targets(row)) or "-", status(row)]
@@ -795,8 +778,8 @@ def render_matrix(group: str, build: str) -> str:
     parts = [f"{TITLES[group]}, {BUILDS[build]}, from `{name}`. Medians, IQRs and minimums of the timed "
              "samples (each sample is the mean of a batch of calls); both libraries at the thread count in "
              "the threads column. A ratio is the baseline's median time divided by Peregrine's; a percentage "
-             "compares Peregrine with its own reference. Seeds counts the seeds that passed the CV gate; a "
-             "noisy cell shows no number."]
+             "compares Peregrine with its own reference. Seeds counts the seeds whose spread passed the limit. A cell "
+             "where none did is noisy: it shows no time, and its ratio is the range over its seeds."]
     ordered = sorted(rows.values(), key=_sort_key)
     for title in sorted({_section(r) for r in ordered}, key=SECTIONS.index):
         if title:
@@ -819,12 +802,12 @@ def render_matrix(group: str, build: str) -> str:
 
 
 RENDER = {
+    "one_core": render_one_core,
     "headline": render_headline,
     "losses": render_losses,
     "hardware": render_hardware,
     "environment": render_environment,
-    "compare": lambda: render_compare(short=True),
-    "compare_full": lambda: render_compare(short=False),
+    "compare": render_compare,
 }
 RENDER.update({f"matrix_{g}_{b}": (lambda g=g, b=b: render_matrix(g, b)) for g, b in MATRIX})
 
