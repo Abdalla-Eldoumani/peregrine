@@ -115,7 +115,7 @@ def _operands(dtype, m, k, n, seed=0):
 def _cpu_backend():
     # A CUDA build may auto-route a float32 product to the device; these tests
     # are about the CPU kernels.
-    prev = pg._backend
+    prev = pg._routing._backend
     pg.set_backend("cpu")
     yield
     pg.set_backend(prev)
