@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core==1.1.1", "nanobind==3.1.0", "numpy>=2.0"]
+requires = ["scikit-build-core==1.2.1", "nanobind==3.1.0", "numpy>=2.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -46,8 +46,8 @@ Issues = "https://github.com/Abdalla-Eldoumani/peregrine/issues"
 Changelog = "https://github.com/Abdalla-Eldoumani/peregrine/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-test = ["pytest==9.1.1", "hypothesis==6.170.5", "threadpoolctl==3.7.0"]
-bench = ["threadpoolctl==3.7.0", "matplotlib==3.11.2"]
+test = ["pytest==9.2.0", "hypothesis==6.177.3", "threadpoolctl==3.8.0"]
+bench = ["threadpoolctl==3.8.0", "matplotlib==3.11.2"]
 
 [tool.scikit-build]
 minimum-version = "0.10"
